@@ -468,7 +468,12 @@ main() {
     command -v npm >/dev/null 2>&1 && start_node "$@"
     command -v php >/dev/null 2>&1 && start_php "$@"
     command -v java >/dev/null 2>&1 && start_java "$@"
-    if command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+    ## python3 常被基础系统/其他包连带安装（如 PHP 镜像自带 /usr/bin/python3），
+    ## 不能只看 python 命令是否存在；仅当容器里没有 PHP/Java/Node 运行时时才按 Python 应用启动
+    if { command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; } &&
+        ! command -v php >/dev/null 2>&1 &&
+        ! command -v java >/dev/null 2>&1 &&
+        ! command -v npm >/dev/null 2>&1; then
         start_python "$@"
     fi
 
