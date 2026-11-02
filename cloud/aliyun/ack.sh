@@ -21,7 +21,7 @@ show_ack_help() {
     echo "  get-node [<集群ID>] [format]           - 列出集群节点（集群ID可选，可使用fzf选择）"
     echo "  add-node [<集群ID>] [<节点池>] [数量]   - 添加集群节点（集群ID和节点池可选，可使用fzf选择）"
     echo "  del-node [<集群ID>] [<节点名>]          - 移除集群节点（集群ID和节点名可选，可使用fzf选择）"
-    echo "  set-node restart [<节点名>]             - 重启单个节点上的所有 deployment（节点名可选，可使用fzf选择）"
+    echo "  set-node restart [<节点名>]             - 重启单个节点上的所有 deployment（节点名可选，可使用fzf选择；支持虚拟节点）"
     echo "  set-node cordon [内存阈值]               - 根据节点内存使用率自动 cordon/uncordon（默认阈值 94）"
     echo "  节点池："
     echo "  add-pool [<集群ID>] [<名称>]             - 新建节点池并加入集群（名称缺省自动生成 pool-时间戳）"
@@ -1388,13 +1388,17 @@ _ack_pool_schedule_set() {
 
 # 重启节点上所有 deployment（跳过 kube-system/kruise-system 与 fly-nginx/fly-php 前缀，逐个重启间隔 30s）
 _ack_restart_node_deployments() {
-    local node_name=$1
+    # 重启节点上运行的 deployment；默认跳过 fly-nginx/fly-php（真实节点上 PHP 由 WorkloadSpread 管理），
+    # 传 --all 时不跳过 —— 虚拟节点上跑的正是 elastic PHP pod，必须一并重启
+    local node_name=$1 include_all=${2:-}
     local ns rs dep count=0
     while IFS=$'\t' read -r ns rs; do
         [ -z "$rs" ] && continue
         dep="${rs%-*}"
-        [[ $dep =~ fly-nginx ]] && continue
-        [[ $dep =~ fly-php ]] && continue
+        if [ "$include_all" != "--all" ]; then
+            [[ $dep =~ fly-nginx ]] && continue
+            [[ $dep =~ fly-php ]] && continue
+        fi
         count=$((count + 1))
         echo "重启 \"$ns/$dep\""
         kubectl rollout restart deployment "$dep" -n "$ns" || echo "警告：$ns/$dep 重启失败" >&2
@@ -1407,22 +1411,31 @@ _ack_restart_node_deployments() {
     [ "$count" -eq 0 ] && echo "节点 $node_name 上没有匹配的 deployment，无需重启。"
 }
 
-# 重启单个节点上的所有 deployment（先 cordon 停新调度，重启后节点保持不可调度）
+# 重启单个节点上的所有 deployment：
+#   真实节点：cordon 停新调度 → 重启（跳过 fly-nginx/fly-php，PHP 由 WorkloadSpread 管理），节点保持不可调度
+#   虚拟节点（virtual-kubelet/ECI）：不 cordon（它是 elastic 池唯一节点，cordon 会让 elastic 整体不可调度）
+#     → 重启其上全部 deployment（含 elastic 的 fly-php* pod）
 ack_restart_node() {
     local node_name=$1
 
     if [ -z "$node_name" ]; then
         local candidates
-        candidates=$(kubectl get nodes -o jsonpath="{.items[*].metadata.name}" |
-            tr ' ' '\n' | grep -v virtual | grep -v '^$')
-        node_name=$(resolve_from_candidates "" "选择要重启部署的节点" "错误：没有可用的非虚拟节点。" "$candidates") || return 1
+        candidates=$(kubectl get nodes -o name --no-headers 2>/dev/null | sed 's|^node/||' |
+            awk '{ printf "%s%s\n", $0, ($0 ~ /virtual/ ? "  [虚拟]" : "") }')
+        node_name=$(resolve_from_candidates "" "选择要重启部署的节点（含虚拟节点）" "错误：没有可用的节点。" "$candidates") || return 1
+        node_name=$(echo "$node_name" | awk '{print $1}')
     fi
 
-    echo "标记节点不可调度（cordon）..."
-    kubectl cordon "$node_name"
+    if [[ "$node_name" == *virtual* ]]; then
+        echo "节点 $node_name 是虚拟节点：跳过 cordon（cordon 会使 elastic 池不可调度），重启其上全部 deployment（含 PHP）..."
+        _ack_restart_node_deployments "$node_name" --all
+    else
+        echo "标记节点不可调度（cordon）..."
+        kubectl cordon "$node_name"
 
-    echo "重启节点 $node_name 上的 deployment："
-    _ack_restart_node_deployments "$node_name"
+        echo "重启节点 $node_name 上的 deployment："
+        _ack_restart_node_deployments "$node_name"
+    fi
 }
 
 # 重启节点池内所有节点上的 deployment（逐个节点依次重启，节点间间隔 30s）
