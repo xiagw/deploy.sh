@@ -182,6 +182,12 @@ parse_params() {
 
 # ---- 前置：加载公共库、选择 profile、读取 URL/Token ----
 prepare_workspace() {
+    # glab 是本脚本唯一的 API 驱动，缺失时自动安装（_install_glab 来自 lib/common.sh）
+    # TODO: _install_glab 的 darwin 分支只走 brew，本机用 mise 安装，待改为优先 mise
+    if ! command -v glab >/dev/null 2>&1; then
+        _install_glab || die "glab not installed and auto-install failed"
+    fi
+
     [[ -f "$ME_ENV" ]] || die "not found env config: $ME_ENV"
 
     if [[ -n "$arg_profile" ]]; then
