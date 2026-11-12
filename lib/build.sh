@@ -579,13 +579,17 @@ _build_dispatch() {
     local has_dockerfile=false file
     local docker_build_failed=false
 
-    ## 仓库是否自带 Dockerfile：早于提示块判定——已有 Dockerfile 说明研发已接管构建，无需再刷接管清单
-    for file in Dockerfile{,.*}; do
-        if [[ -f "${G_REPO_DIR}/${file}" ]]; then
-            has_dockerfile=true
-            break
-        fi
-    done
+    ## 仓库是否自带业务 Dockerfile（git 跟踪才算；工具 overlay 生成的 Dockerfile 不算）：
+    ## 自带说明研发已接管构建，无需再刷接管清单
+    local tracked_dockerfiles
+    tracked_dockerfiles="$(git -C "${G_REPO_DIR}" ls-files -- 'Dockerfile' 'Dockerfile.*' 2>/dev/null)"
+    while IFS= read -r file; do
+        case "${file}" in
+        "" | Dockerfile.base | Dockerfile.tests) continue ;;
+        esac
+        has_dockerfile=true
+        break
+    done <<<"${tracked_dockerfiles}"
 
     _msg task "Starting build process for ${lang%:}"
 
