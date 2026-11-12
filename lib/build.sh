@@ -578,24 +578,31 @@ _build_dispatch() {
     ## 语言由构建流程内部探测（detect_repo_language 有缓存，重复调用廉价）
     lang="$(detect_repo_language)"
     local lang_type="${lang%%:*}" # Extract language type without version/docker suffix
-    local has_dockerfile=false file
+    local has_dockerfile=false custom_dockerfile=false file
     local docker_build_failed=false
 
-    ## 仓库是否自带业务 Dockerfile（git 跟踪才算；工具 overlay 生成的 Dockerfile 不算）：
-    ## 自带说明研发已接管构建，无需再刷接管清单
+    ## 构建分派依据：仓库里有 Dockerfile 就走 Docker 构建（含工具 overlay 生成的那份）
+    for file in Dockerfile{,.*}; do
+        if [[ -f "${G_REPO_DIR}/${file}" ]]; then
+            has_dockerfile=true
+            break
+        fi
+    done
+
+    ## 提示依据：只有研发提交并被 git 跟踪的 Dockerfile 才算"已接管"，工具生成的仍要展示接管清单
     local tracked_dockerfiles
     tracked_dockerfiles="$(git -C "${G_REPO_DIR}" ls-files -- 'Dockerfile' 'Dockerfile.*' 2>/dev/null)"
     while IFS= read -r file; do
         case "${file}" in
         "" | Dockerfile.base | Dockerfile.tests) continue ;;
         esac
-        has_dockerfile=true
+        custom_dockerfile=true
         break
     done <<<"${tracked_dockerfiles}"
 
     _msg task "Starting build process for ${lang%:}"
 
-    if [[ "${has_dockerfile}" == true ]]; then
+    if [[ "${custom_dockerfile}" == true ]]; then
         ## 已接管：只留仍需研发决策的 tests 一句，避免每次构建都刷 10 行接管说明
         _msg note "仓库已有 Dockerfile，构建方式由仓库决定（跳过自动模板）；测试镜像可用 Dockerfile.tests 接管: --test-unit/--test-function/--test-performance 或 PIPELINE_*_TEST"
     else
