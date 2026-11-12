@@ -40,9 +40,11 @@ ensure_buildx_builder() {
     if "${IS_CHINA:-false}"; then
         local mirror="docker.m.daocloud.io/"
     fi
+    ## buildkit 版本必须固定：用浮动 tag（原 buildx-stable-1）时，各节点在不同时间创建会拉到不同版本
+    ## （2026-11 事故：node1=0.32.2 / node2-4=0.31.2，同一流水线随调度换版本）。升级请同时更新这里与全部节点容器
     if ! docker buildx inspect "$builder_name" >/dev/null 2>&1; then
         local c=0 created=0 append_flag=()
-        local buildkit_image="${mirror}${ENV_BUILDX_IMAGE:-moby/buildkit:buildx-stable-1}"
+        local buildkit_image="${mirror}${ENV_BUILDX_IMAGE:-moby/buildkit:v0.34.2}"
         for dk_host in "${ENV_BUILDX_REMOTE_HOSTS[@]}"; do
             ((++c))
             ## 容忍部分节点失败：任一成功即继续；仅全部失败才算构建失败
@@ -66,7 +68,7 @@ ensure_buildx_builder() {
 
 ensure_buildx_builder_kubernetes() {
     # 在 k8s 中创建 buildx builder
-    # docker buildx create --driver kubernetes --name deploy-builder --driver-opt namespace=buildkit,replicas=1 --driver-opt image=docker.m.daocloud.io/moby/buildkit:buildx-stable-1 --bootstrap
+    # docker buildx create --driver kubernetes --name deploy-builder --driver-opt namespace=buildkit,replicas=1 --driver-opt image=docker.m.daocloud.io/moby/buildkit:v0.34.2 --bootstrap
     [[ "${G_DEBUG_ON:-false}" == true ]] && return
     [[ -z "${ENV_BUILDX_KUBERNETES_NAMESPACE:-}" ]] && return
     if "${IS_CHINA:-false}"; then
@@ -74,7 +76,7 @@ ensure_buildx_builder_kubernetes() {
     fi
     local builder_name="deploy-builder-k8s"
     if ! docker buildx inspect "$builder_name" >/dev/null 2>&1; then
-        local buildkit_image="${mirror}${ENV_BUILDX_IMAGE:-moby/buildkit:buildx-stable-1}"
+        local buildkit_image="${mirror}${ENV_BUILDX_IMAGE:-moby/buildkit:v0.34.2}"
         docker buildx create --driver kubernetes --name "$builder_name" \
             --driver-opt namespace="${ENV_BUILDX_KUBERNETES_NAMESPACE:-buildkit}" \
             --driver-opt replicas="${ENV_BUILDX_KUBERNETES_REPLICAS:-1}" \
