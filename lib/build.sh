@@ -581,8 +581,12 @@ _build_dispatch() {
     local has_dockerfile=false custom_dockerfile=false file
     local docker_build_failed=false
 
-    ## 构建分派依据：仓库里有 Dockerfile 就走 Docker 构建（含工具 overlay 生成的那份）
+    ## 构建分派依据：仓库里有业务 Dockerfile 就走 Docker 构建（含工具 overlay 生成的那份）；
+    ## Dockerfile.base / Dockerfile.tests 是中间层与测试镜像，不能当业务镜像构建
     for file in Dockerfile{,.*}; do
+        case "${file}" in
+        Dockerfile.base | Dockerfile.tests) continue ;;
+        esac
         if [[ -f "${G_REPO_DIR}/${file}" ]]; then
             has_dockerfile=true
             break
