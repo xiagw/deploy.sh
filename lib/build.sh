@@ -578,35 +578,22 @@ _build_dispatch() {
     ## 语言由构建流程内部探测（detect_repo_language 有缓存，重复调用廉价）
     lang="$(detect_repo_language)"
     local lang_type="${lang%%:*}" # Extract language type without version/docker suffix
-    local has_dockerfile=false custom_dockerfile=false file
+    local has_dockerfile=false custom_build=false
     local docker_build_failed=false
 
-    ## 构建分派依据：仓库里有业务 Dockerfile 就走 Docker 构建（含工具 overlay 生成的那份）；
-    ## Dockerfile.base / Dockerfile.tests 是中间层与测试镜像，不能当业务镜像构建
-    for file in Dockerfile{,.*}; do
-        case "${file}" in
-        Dockerfile.base | Dockerfile.tests) continue ;;
-        esac
-        if [[ -f "${G_REPO_DIR}/${file}" ]]; then
-            has_dockerfile=true
-            break
-        fi
-    done
+    ## 构建分派依据：只有业务 Dockerfile 能当镜像构建入口。Dockerfile.base 是基础镜像（中间层），
+    ## Dockerfile.tests 是测试镜像，两者都不是可直接运行的应用镜像
+    [[ -f "${G_REPO_DIR}/Dockerfile" ]] && has_dockerfile=true
 
-    ## 提示依据：只有研发提交并被 git 跟踪的 Dockerfile 才算"已接管"，工具生成的仍要展示接管清单
-    local tracked_dockerfiles
-    tracked_dockerfiles="$(git -C "${G_REPO_DIR}" ls-files -- 'Dockerfile' 'Dockerfile.*' 2>/dev/null)"
-    while IFS= read -r file; do
-        case "${file}" in
-        "" | Dockerfile.base | Dockerfile.tests) continue ;;
-        esac
-        custom_dockerfile=true
-        break
-    done <<<"${tracked_dockerfiles}"
+    ## 提示依据：研发提交并 git 跟踪 Dockerfile 或 Dockerfile.base 即视为接管（与 repo_overlay_files
+    ## 跳过自动生成的判断同一把尺）；工具 overlay 生成的 Dockerfile 不算
+    if repo_base_is_custom; then
+        custom_build=true
+    fi
 
     _msg task "Starting build process for ${lang%:}"
 
-    if [[ "${custom_dockerfile}" == true ]]; then
+    if [[ "${custom_build}" == true ]]; then
         ## 已接管：只留仍需研发决策的 tests 一句，避免每次构建都刷 10 行接管说明
         _msg note "仓库已有 Dockerfile，构建方式由仓库决定（跳过自动模板）；测试镜像可用 Dockerfile.tests 接管: --test-unit/--test-function/--test-performance 或 PIPELINE_*_TEST"
     else
@@ -643,6 +630,13 @@ _build_dispatch() {
             has_dockerfile=false
             ;;
         esac
+    fi
+
+    ## 只提交 Dockerfile.base 而无业务 Dockerfile：repo_overlay_files 已跳过模板生成，此时既没有可构建的
+    ## 业务镜像，也不能拿基础镜像顶上 → 明确报错，别悄悄退回系统构建（只出 jar、不推镜像，部署必挂）
+    if [[ "${PROJECT_BUILD_METHOD:-auto}" != "system" ]] && [[ "${PROJECT_PREFER_DOCKER:-true}" == true ]] && [[ "${has_dockerfile}" != true ]] && [[ -f "${G_REPO_DIR}/Dockerfile.base" ]]; then
+        _msg error "仓库只提交了 Dockerfile.base 而没有 Dockerfile：基础镜像不能当业务镜像构建；请补 Dockerfile，或删掉 Dockerfile.base 让工具生成模板"
+        return 1
     fi
 
     # Priority 1: Try Docker build if Dockerfile exists and Docker is available

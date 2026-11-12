@@ -4,13 +4,16 @@
 bats_require_minimum_version 1.5.0
 
 ## 构建方式分派回归测试（_build_dispatch）
-## 关键约束：是否走 Docker 构建 与 是否打印接管清单 是两件事——
-##   仓库里存在业务 Dockerfile（含工具 overlay 生成的）→ 必须走 Docker 构建并推送镜像；
-##   只有研发提交并 git 跟踪的 Dockerfile 才认为"已接管"，此时才省略接管清单。
-## 背景：两者曾共用同一个变量，导致没有自带 Dockerfile 的项目掉进系统构建、不推镜像，部署拉不到 tag。
+## 三个概念必须分清：
+##   业务 Dockerfile（Dockerfile）→ 决定是否走镜像构建；Dockerfile.base 是基础镜像、Dockerfile.tests 是
+##     测试镜像，都不能当业务镜像构建入口；
+##   研发接管（git 跟踪 Dockerfile 或 Dockerfile.base）→ 只决定打一行提示还是完整接管清单；
+##   只提交 Dockerfile.base 而无 Dockerfile → overlay 不再生成模板，必须报错，不能悄悄退回系统构建。
+## 背景：上述判断曾共用一个变量，导致无自带 Dockerfile 的项目掉进系统构建、不推镜像，部署拉不到 tag。
 setup() {
     source "${BATS_TEST_DIRNAME}/helper.bash"
     source "${REPO_ROOT}/lib/common.sh"
+    source "${REPO_ROOT}/lib/repo.sh"
     source "${REPO_ROOT}/lib/build.sh"
 
     _msg() { printf '%s|%s\n' "$1" "$2" >&2; }
@@ -71,15 +74,29 @@ commit_file() {
     [[ "${output}" != *"BUILD_IMAGE_CALLED"* ]]
 }
 
-@test "Dockerfile.base alone does not count as a business Dockerfile" {
+@test "Dockerfile.base only is an error, never a silent system build" {
     printf 'FROM scratch\n' >"${G_REPO_DIR}/Dockerfile.base"
     commit_file Dockerfile.base
 
     run _build_dispatch
 
+    [ "${status}" -eq 1 ]
+    [[ "${output}" == *"只提交了 Dockerfile.base"* ]]
+    [[ "${output}" != *"BUILD_IMAGE_CALLED"* ]]
+    [[ "${output}" != *"SYSTEM_BUILD_CALLED"* ]]
+}
+
+@test "Dockerfile.base plus Dockerfile counts as takeover and builds the image" {
+    printf 'FROM scratch\n' >"${G_REPO_DIR}/Dockerfile.base"
+    printf 'ARG BASE_IMAGE\nFROM scratch\n' >"${G_REPO_DIR}/Dockerfile"
+    commit_file Dockerfile.base
+    commit_file Dockerfile
+
+    run _build_dispatch
+
     [ "${status}" -eq 0 ]
-    [[ "${output}" == *"SYSTEM_BUILD_CALLED"* ]]
-    [[ "${output}" == *"研发可提交以下文件接管自动环节"* ]]
+    [[ "${output}" == *"BUILD_IMAGE_CALLED"* ]]
+    [[ "${output}" == *"仓库已有 Dockerfile"* ]]
 }
 
 @test "PROJECT_PREFER_DOCKER=false forces the system build even with a Dockerfile" {
@@ -102,4 +119,15 @@ commit_file() {
     [ "${status}" -eq 0 ]
     [[ "${output}" == *"BUILD_IMAGE_CALLED"* ]]
     [[ "${output}" == *"Using configured build method: docker"* ]]
+}
+
+@test "PROJECT_BUILD_METHOD=system still allows a base-only repo" {
+    printf 'FROM scratch\n' >"${G_REPO_DIR}/Dockerfile.base"
+    commit_file Dockerfile.base
+    export PROJECT_BUILD_METHOD=system
+
+    run _build_dispatch
+
+    [ "${status}" -eq 0 ]
+    [[ "${output}" == *"SYSTEM_BUILD_CALLED"* ]]
 }
