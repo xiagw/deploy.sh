@@ -76,18 +76,23 @@ repo_overlay_files() {
         return 0
     fi
 
-    ## 未接管：本轮由工具生成模板，顺带说明研发可接管的文件（仅在此分支打印，接管后不再刷）
-    _msg note "研发可提交以下文件接管自动环节（默认使用 CI/CD 自动模板）:"
-    _msg note "Dockerfile.base -> 基础镜像 (可选/非必须; 预装依赖，相当于中间层缓存) "
-    _msg note "  重建时机: 首次构建或依赖声明变更 (node=package.json / php=composer.json / python=requirements.txt)"
-    _msg note "  声明未变且 registry 已有 base 时直接复用 (构建快), base 由 deploy.sh 自动构建并推送"
-    _msg note "  base TAG: ${ENV_DOCKER_REGISTRY%/}/base:${G_REPO_NAME}-${G_REPO_BRANCH}"
-    _msg note "  示例: node=npm install / php=composer install / python=pip install -r requirements.txt(或uv), 其他语言自行处理"
-    _msg note "Dockerfile -> 业务镜像 (支持单独提交 Dockerfile ，不必成对提交 base) 固定写法:"
-    _msg note "  ARG BASE_IMAGE"
-    _msg note "  FROM \${BASE_IMAGE} (deploy.sh 会自动注入 tag, 其余行自由)"
-    _msg note "Dockerfile.tests -> 测试镜像 (默认跳过; 启用: --test-unit/--test-function/--test-performance 或 PIPELINE_*_TEST)"
-    _msg note "  镜像内 CMD/ENTRYPOINT 定义测试入口, 框架参考: phpunit/npm test/mvn test/pytest/go test/k6/jmeter 等"
+    ## 未接管：本轮由工具生成模板，顺带说明研发可接管的文件（仅此分支打印，接管后不再刷）
+    ## 多行清单一次输出，避免 11 行每条都带 ⋯ 前缀把日志撑长
+    local takeover_hint
+    read -r -d '' takeover_hint <<EOF || true
+研发可提交以下文件接管自动环节（默认使用 CI/CD 自动模板）:
+Dockerfile.base -> 基础镜像 (可选/非必须; 预装依赖，相当于中间层缓存)
+  重建时机: 首次构建或依赖声明变更 (node=package.json / php=composer.json / python=requirements.txt)
+  声明未变且 registry 已有 base 时直接复用 (构建快), base 由 deploy.sh 自动构建并推送
+  base TAG: ${ENV_DOCKER_REGISTRY%/}/base:${G_REPO_NAME}-${G_REPO_BRANCH}
+  示例: node=npm install / php=composer install / python=pip install -r requirements.txt(或uv), 其他语言自行处理
+Dockerfile -> 业务镜像 (支持单独提交 Dockerfile，不必成对提交 base) 固定写法:
+  ARG BASE_IMAGE
+  FROM \${BASE_IMAGE} (deploy.sh 会自动注入 tag, 其余行自由)
+Dockerfile.tests -> 测试镜像 (默认跳过; 启用: --test-unit/--test-function/--test-performance 或 PIPELINE_*_TEST)
+  镜像内 CMD/ENTRYPOINT 定义测试入口, 框架参考: phpunit/npm test/mvn test/pytest/go test/k6/jmeter 等
+EOF
+    _msg note "${takeover_hint}"
 
     ## 1. Dockerfile 覆盖
     ## Dockerfile.multi：多阶段编译型（java/go/php/nginx）

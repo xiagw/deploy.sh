@@ -134,11 +134,11 @@ flowchart TD
   | # | 步骤 | 条件 | 动作 | log 输出 |
   |---|------|------|------|----------|
   | ① | 语言探测 | 无条件 | `detect_repo_language` 三段式 `lang:ver:docker` | —（内部） |
-  | ② | 研发控制权清单 | 无条件 | 4 条 `_msg note`（Dockerfile.base / Dockerfile / Dockerfile.tests） | 每次 |
+  | ② | 研发接管判断 | git 跟踪了 Dockerfile/Dockerfile.base | 跳过生成，2 条 warn + 1 条 tests 提示 | 每次 |
   | ③ | dry-run 分支 | `--dry` | 只打印计划，不写仓库（Dockerfile/root/.dockerignore 均跳过） | ✓ |
   | ④ | 代码覆盖 | `${G_DATA}/overlay/<仓库名>/<namespace>` 存在用之；否则 `${G_DATA}/overlay/<仓库名>` 存在（每次幂等） | `rsync -a --exclude=Dockerfile.* --exclude=Dockerfile` → G_REPO_DIR | `overlay code:` 每次 |
   | ⑤ | 跳过分支 | `--disable-overlay` | 提前 return | `overlay disabled` |
-  | ⑥ | 研发接管判断 | git 跟踪了 Dockerfile/Dockerfile.base | 跳过生成 + 2 条 warn | 每次 |
+  | ⑥ | 研发控制权清单 | ② 为假（未接管） | 1 块 `_msg note`（11 行清单，一次输出，仅首行带 `⋯` 前缀） | 每次未接管 |
   | ⑦ | Dockerfile 生成（case lang） | node 静态：cp Dockerfile.web + nginx-spa.conf；node 后端/python：无 base 才 cp single 为 base，Dockerfile 每次 echo FROM；php/java/go/nginx：cp multi；其它：cp single | 写 G_REPO_DIR | `generate Dockerfile:` 每次（base 仅缺失时） |
   | ⑧ | .dockerignore | 仅不存在时 | cp | `overlay .dockerignore`（被清则每次） |
   | ⑨ | 重置语言缓存 | 无条件 | `unset G_REPO_LANG_CACHE*` | — |
