@@ -39,7 +39,10 @@ ARG BUILD_SCRIPT_ARG=
 
 WORKDIR /src
 # 依赖缓存（maven/go），源码由构建时 bind mount 到 /src
-RUN --mount=type=cache,target=/root/.m2,id=maven_cache,sharing=shared \
+# maven_cache 必须 sharing=locked：maven 本地仓库不是跨进程安全的，多个构建并发写同一 cache 会把 jar 截成
+# 0 字节（2026-11-09 j2033 develop/main 并发构建 → spring 4 个 jar 变 0 字节，此后所有 java 构建报
+# "zip file is empty"）。locked 让并发构建在该 cache 上串行，go/npm 等 lock 文件机制安全的缓存仍用 shared
+RUN --mount=type=cache,target=/root/.m2,id=maven_cache,sharing=locked \
     --mount=type=cache,target=/go/pkg/mod,id=go_mod_cache,sharing=shared \
     --mount=type=bind,target=/src,rw \
     set -xe; \

@@ -432,10 +432,32 @@ _build_web() {
     fi
 }
 
+_prune_broken_m2_jars() {
+    # 删除 maven 本地仓库里 0 字节的 jar（共享 cache mount 被并发构建/中断写坏的残骸）。
+    # mvn 只看 jar 是否存在（外加 _remote.repositories），坏文件不删就永远报 "zip file is empty"，
+    # 参考 2026-11-09 j2033 develop/main 并发构建污染 node1 缓存的事故。
+    local listing count jar
+    command -v find >/dev/null 2>&1 || {
+        echo "WARN: find not found, skip zero-byte jar pruning" >&2
+        return 0
+    }
+    listing="$(find "${HOME}/.m2" -name '*.jar' -size 0c 2>/dev/null)"
+    [ -n "${listing}" ] || return 0
+    count="$(printf '%s\n' "${listing}" | wc -l | tr -d ' ')"
+    echo "WARN: ${count} 个 0 字节 jar（缓存写坏），删除后由 mvn 重新下载:"
+    printf '%s\n' "${listing}" | sed 's/^/  /'
+    while IFS= read -r jar; do
+        if [ -n "${jar}" ]; then rm -f "${jar}"; fi
+    done <<<"${listing}"
+}
+
 _build_maven() {
     # Set up Maven options with standard parameters
     mvn_opts="mvn -T 1C --batch-mode --update-snapshots -DskipTests -Dmaven.compile.fork=true clean package"
     [ -f "$HOME/.m2/settings.xml" ] && mvn_opts+=" --settings=$HOME/.m2/settings.xml"
+
+    ## 共享 maven 缓存自愈：先清掉 0 字节 jar，否则 mvn 复用坏文件必报 "zip file is empty"
+    _prune_broken_m2_jars
 
     # Run Maven build
     $mvn_opts
