@@ -137,12 +137,29 @@ _duration_to_seconds() {
     printf '%s' "$total"
 }
 
+_current_rs_pod_selector() {
+    # 当前 ReplicaSet 的 pod 选择器：滚动更新期间旧 RS 的 pod 仍挂着 instance 标签，
+    # 只看 instance 会把旧 RS 残留的 Error/CrashLoop pod 当成本轮失败
+    # （2026-11-13 wmdz-api：9h 前的 Error pod 让 2 副本发布在 73s 被误判失败）
+    # 取不到 RS（非 helm 标准标签/部署刚创建）时退回 instance 标签
+    local release_name="${1:?release_name is required}"
+    local rs_name rs_hash
+    rs_name="$($KUBECTL_OPT -n "${G_NAMESPACE}" get rs -l "app.kubernetes.io/instance=${release_name}" \
+        --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -1)"
+    rs_hash="${rs_name##*-}"
+    if [[ -n "${rs_hash}" ]]; then
+        echo "app.kubernetes.io/instance=${release_name},pod-template-hash=${rs_hash}"
+    else
+        echo "app.kubernetes.io/instance=${release_name}"
+    fi
+}
+
 _rollout_diagnostics() {
     # 收集并打印 pod 状态 + 日志，诊断 rollout 失败
     local release_name="${1:?release_name is required}"
     local diag_pods=()
     _msg task "Fetching pod status and logs for [${release_name}] to diagnose"
-    mapfile -t diag_pods < <($KUBECTL_OPT -n "${G_NAMESPACE}" get pods -l "app.kubernetes.io/instance=${release_name}" --no-headers 2>/dev/null | awk '{print $1}')
+    mapfile -t diag_pods < <($KUBECTL_OPT -n "${G_NAMESPACE}" get pods -l "$(_current_rs_pod_selector "${release_name}")" --no-headers 2>/dev/null | awk '{print $1}')
     if [[ "${#diag_pods[@]}" -eq 0 ]]; then
         _msg warn "No pods found by instance label, falling back to name grep"
         mapfile -t diag_pods < <($KUBECTL_OPT -n "${G_NAMESPACE}" get pods --no-headers 2>/dev/null | grep "${release_name}" | awk '{print $1}')
@@ -170,8 +187,10 @@ _wait_kubernetes_rollout() {
     # 命中终态错误/进度卡死则快速失败。
     local release_name="${1:?release_name is required}"
     local timeout="${2:-180}" poll_interval="${3:-5}"
-    local deadline bad_pod current ret status_out
+    local deadline bad_pod current ret status_out pod_selector
     deadline=$(( $(date +%s) + timeout ))
+    ## 终态检查只覆盖本轮 ReplicaSet 的 pod；旧 RS 的失败 pod 与本轮发布无关，不参与判定
+    pod_selector="$(_current_rs_pod_selector "${release_name}")"
 
     _msg task "Monitoring deployment [${release_name}] in namespace [${G_NAMESPACE}] (timeout: ${timeout}s)"
     while :; do
@@ -192,7 +211,7 @@ _wait_kubernetes_rollout() {
         fi
 
         # Terminal pod state → fail fast
-        bad_pod="$($KUBECTL_OPT -n "${G_NAMESPACE}" get pods -l "app.kubernetes.io/instance=${release_name}" --no-headers 2>/dev/null | grep -E 'CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Error|OOMKilled|RunContainerError|CreateContainerConfigError|CreateContainerError|DeadlineExceeded|ContainerCannotRun|InvalidImageName')"
+        bad_pod="$($KUBECTL_OPT -n "${G_NAMESPACE}" get pods -l "${pod_selector}" --no-headers 2>/dev/null | grep -E 'CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Error|OOMKilled|RunContainerError|CreateContainerConfigError|CreateContainerError|DeadlineExceeded|ContainerCannotRun|InvalidImageName')"
         if [[ -n "${bad_pod}" ]]; then
             _msg error "[${release_name}] pod in terminal state:"
             echo "${bad_pod}"
