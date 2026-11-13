@@ -173,7 +173,7 @@ _wait_kubernetes_rollout() {
     local deadline bad_pod current ret status_out
     deadline=$(( $(date +%s) + timeout ))
 
-    _msg task "Monitoring [${release_name}] in namespace [${G_NAMESPACE}] (timeout: ${timeout}s)"
+    _msg task "Monitoring deployment [${release_name}] in namespace [${G_NAMESPACE}] (timeout: ${timeout}s)"
     while :; do
         # Authoritative rolling-rollout check: blocks up to poll_interval, exits 0
         # only when the new RS is fully ready; non-zero while still in progress.
