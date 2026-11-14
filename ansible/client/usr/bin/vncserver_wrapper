@@ -3,9 +3,8 @@
 USER="$1"
 INSTANCE="$2"
 
-file_vncusers=/etc/sysconfig/vncusers
-if [ -f $file_vncusers ]; then
-	get_user=$(awk -F= '/^'"${INSTANCE}"'=/ {print $2}' ${file_vncusers} 2>/dev/null | tail -n 1)
+if [ -f /etc/sysconfig/vncusers ]; then
+	get_user=$(awk -F= '/^'"${INSTANCE}"'=/ {print $2}' /etc/sysconfig/vncusers 2>/dev/null | tail -n 1)
 	[ -n "$get_user" ] && USER="$get_user"
 fi
 
