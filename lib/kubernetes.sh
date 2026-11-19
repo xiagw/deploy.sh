@@ -327,7 +327,8 @@ build_base_image() {
     # @param $1 image_tag The tag of the base image to build (e.g. mysql:8.0, amazoncorretto:17)
     # 环境变量 G_BAKE_PLATFORMS：逗号分隔的构建平台，默认 linux/amd64,linux/arm64；
     #   CI 只出单架构时设为 linux/amd64，省掉 QEMU 模拟（arm64 构建慢数倍）
-  local image_tag="$1" mirror registry proxy_url bake_target tag_left tag_right
+  ## dk_file 必须在此声明：java/node 等分支不赋值，CI 的 set -u 会在收尾 rm 时报 unbound variable
+  local image_tag="$1" mirror registry proxy_url bake_target tag_left tag_right dk_file=""
   local platforms platform_list p
   local bake_file="${G_DATA}/cache/base-bake.hcl"
   mkdir -p "${G_DATA}/cache"
@@ -403,7 +404,7 @@ build_base_image() {
         RUN_TAG = \"${tag_right}\"
         APP_PORTS = \"80 443\"
         APP_CMD = \"\""
-    local dk_file="${G_PATH}/conf/Dockerfile.nginx"
+    dk_file="${G_PATH}/conf/Dockerfile.nginx"
     if ! ${G_DRY_RUN:-false}; then
         cp -vf "${G_PATH}/conf/Dockerfile.single" "${dk_file}"
         sed -i -e "/^CMD/ s@^@#@" "$dk_file"
