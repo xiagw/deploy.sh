@@ -11,6 +11,10 @@
 #       PAT 需要 "manage repositories" 权限（Repo Read, Write, Delete），仅 Read & Write 会 403。
 # 依赖的仓库 secret：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（PAT，需 Read & Write）
 name: Base Images
+## 运行列表里直接显示本次构建的镜像（run-name 支持 github / inputs 上下文），
+## 例：Base Images · php:8.1,mysql:8.0
+## platforms 不放进来：默认值几乎不变，且会把名字挤长；点进 run 就能看到
+run-name: "Base Images · ${{ inputs.images }}"
 
 on:
   workflow_dispatch:
