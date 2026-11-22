@@ -1,39 +1,145 @@
 #!/usr/bin/env bash
 # -*- coding: utf-8 -*-
 
-# 基础服务框架 - 提供统一的 API 调用、格式化输出、错误处理等功能
+# 基础服务框架：tccli 统一调用、资源 ID 解析、变更操作收尾、确认交互、列表格式化
 
-# 调用腾讯云 API
+# 统一调用 tccli（唯一出口，服务模块不得直接调用 tccli）
 # 用法: call_tencent_api <service> <action> [参数...]
-# 示例: call_tencent_api cvm DescribeInstances --region ap-guangzhou
+# 说明:
+# - 自动补 --region / --profile；调用方显式传了同名参数时不再重复补，故可用
+#   `call_tencent_api cvm DescribeInstances --region ap-beijing` 覆盖全局地域
+# - 成功: stdout 只有 JSON（tccli 的 JSON 已是扁平结构，无 Response 包裹）
+# - 失败: stdout 为空，tccli 原始异常写 stderr，返回 1
 call_tencent_api() {
-    local service=$1
-    shift
-    local action=$1
-    shift
-    local args=("$@")
-    
-    # 构建腾讯云 CLI 命令
-    local tencent_cmd=("tccli" "$service" "$action")
-    
-    # 添加 profile 参数（如果指定）
-    if [ -n "${profile:-}" ] && [ "$profile" != "default" ]; then
-        tencent_cmd+=("--profile" "$profile")
+    if [[ $# -lt 2 ]]; then
+        echo "错误：call_tencent_api 需要 <service> <action> [参数...]。" >&2
+        return 1
     fi
-    
-    # 添加 region 参数（如果指定）
-    if [ -n "${region:-}" ]; then
-        tencent_cmd+=("--region" "$region")
+
+    local api_args=("$@")
+    local has_region=0 has_profile=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+        --region) has_region=1 ;;
+        --profile) has_profile=1 ;;
+        esac
+    done
+    [[ -n "${region:-}" && $has_region -eq 0 ]] && api_args+=(--region "$region")
+    [[ -n "${profile:-}" && $has_profile -eq 0 ]] && api_args+=(--profile "$profile")
+
+    local result
+    if result=$(tccli "${api_args[@]}" 2>&1); then
+        printf '%s\n' "$result"
+        return 0
     fi
-    
-    # 添加其他参数
-    tencent_cmd+=("${args[@]}")
-    
-    # 执行命令并输出 JSON
-    "${tencent_cmd[@]}" --output json 2>/dev/null || "${tencent_cmd[@]}" --output json
+    [[ -n "$result" ]] && printf '%s\n' "$result" >&2
+    return 1
 }
 
-# 格式化输出结果
+# 通用资源 ID 解析器：已提供则直通；否则 列表 API -> jq 提取 "ID (名称)" 行
+#   -> 空报错 -> 唯一自动选中 -> fzf 选择
+# 用法: id=$(resolve_resource_id <当前值> <提示语> <空列表消息> <jq过滤器> -- <service> <action> [API 参数...]) || return 1
+# 注意: stdout 会被 $() 捕获，所有提示信息必须写 stderr
+resolve_resource_id() {
+    local current=$1 prompt=$2 empty_msg=$3 jq_filter=$4
+    shift 4
+    [ "$1" = "--" ] && shift
+
+    if [ -n "$current" ]; then
+        echo "$current"
+        return 0
+    fi
+
+    local result
+    if ! result=$(call_tencent_api "$@" 2>/dev/null); then
+        echo "错误：无法获取资源列表（${prompt}）。请检查您的凭证和权限。" >&2
+        return 1
+    fi
+
+    resolve_from_candidates "" "$prompt" "$empty_msg" \
+        "$(echo "$result" | jq -r "$jq_filter" 2>/dev/null)"
+}
+
+# 从预取的候选行解析 ID（首列为 ID）：空报错 -> 唯一自动选中 -> fzf 选择
+# 用法: id=$(resolve_from_candidates <当前值> <提示语> <空列表消息> <候选行>) || return 1
+resolve_from_candidates() {
+    local current=$1 prompt=$2 empty_msg=$3 candidates=$4
+
+    if [ -n "$current" ]; then
+        echo "$current"
+        return 0
+    fi
+
+    if [ -z "$candidates" ]; then
+        echo "${empty_msg:-错误：没有找到资源。}" >&2
+        return 1
+    fi
+
+    if [ "$(echo "$candidates" | grep -c '[^[:space:]]')" -eq 1 ]; then
+        local only_id
+        only_id=$(echo "$candidates" | awk '{print $1}')
+        echo "自动选择唯一候选（${prompt}）: $only_id" >&2
+        echo "$only_id"
+        return 0
+    fi
+
+    local selected
+    selected=$(select_with_fzf "$prompt" "$candidates" | awk '{print $1}')
+    if [ -z "$selected" ]; then
+        echo "错误：未选择（${prompt}），操作取消。" >&2
+        return 1
+    fi
+    echo "$selected"
+}
+
+# 变更操作统一收尾：成功则 jq 美化 + log_result；失败则中文报错 + 原始异常到 stderr
+# 用法: call_api_logged <service_name> <operation> <失败消息> -- <service> <action> [API 参数...]
+call_api_logged() {
+    local service_name=$1 operation=$2 err_msg=$3
+    shift 3
+    [ "$1" = "--" ] && shift
+
+    local result
+    if result=$(call_tencent_api "$@" 2>&1); then
+        echo "$result" | jq '.' 2>/dev/null || echo "$result"
+        log_result "${profile:-}" "${region:-}" "$service_name" "$operation" "$result"
+        return 0
+    fi
+    echo "${err_msg:-错误：${operation} 操作失败。}" >&2
+    [[ -n "$result" ]] && echo "$result" >&2
+    return 1
+}
+
+# 删除操作统一收尾：成功/失败均写 log_delete_operation
+# 用法: call_api_del_logged <service_name> <resource_id> <资源类型> <失败消息> -- <service> <action> [API 参数...]
+call_api_del_logged() {
+    local service_name=$1 resource_id=$2 resource_type=$3 err_msg=$4
+    shift 4
+    [ "$1" = "--" ] && shift
+
+    local result
+    if result=$(call_tencent_api "$@" 2>&1); then
+        echo "$result" | jq '.' 2>/dev/null || echo "$result"
+        log_delete_operation "${profile:-}" "${region:-}" "$service_name" "$resource_id" "$resource_type" "成功" "$result"
+        return 0
+    fi
+    echo "${err_msg:-错误：删除失败。}" >&2
+    [[ -n "$result" ]] && echo "$result" >&2
+    log_delete_operation "${profile:-}" "${region:-}" "$service_name" "$resource_id" "$resource_type" "失败" "$result"
+    return 1
+}
+
+# 判断是否为受支持的输出格式
+is_output_format() {
+    case "$1" in
+    json | tsv | human) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# 格式化输出结果（json 原样透传；tsv 输出原始制表符行；human 走对齐/映射脚本）
+# 用法: format_output <result> <format> <service_name> <operation> <table_header> <jq_filter> \
+#         [status_mapper] [empty_message] [title] [human_header]
 format_output() {
     local result=$1
     local format=$2
@@ -44,235 +150,55 @@ format_output() {
     local status_mapper=${7:-""}
     local empty_message=${8:-"没有找到资源。"}
     local title=${9:-"列出资源："}
-    
+    local human_header=${10:-""}
+
     case "$format" in
     json)
         echo "$result"
         ;;
     tsv)
-        if [ -n "$table_header" ]; then
-            echo -e "$table_header"
-        fi
-        if [ -n "$jq_filter" ]; then
-            echo "$result" | jq -r "$jq_filter"
-        fi
+        [[ -n "$table_header" ]] && echo -e "$table_header"
+        [[ -n "$jq_filter" ]] && echo "$result" | jq -r "$jq_filter"
         ;;
     human | *)
         echo "$title"
         local temp_output
         temp_output=$(echo "$result" | jq -r "$jq_filter" 2>/dev/null)
-        local count
-        if [ -n "$temp_output" ] && [ "$temp_output" != "null" ] && [ "$temp_output" != "" ]; then
-            count=$(echo "$temp_output" | grep -c . || echo "0")
-        else
-            count="0"
-        fi
-        
-        if [ "$count" = "0" ] || [ -z "$count" ]; then
+        if [ -z "$temp_output" ] || [ "$temp_output" = "null" ]; then
             echo "$empty_message"
         else
-            if [ -n "$table_header" ]; then
+            if [ "$human_header" = "-" ]; then
+                :
+            elif [ -n "$human_header" ]; then
+                echo -e "$human_header"
+            elif [ -n "$table_header" ]; then
                 echo -e "$table_header" | head -1
             fi
-            if [ -n "$temp_output" ] && [ "$temp_output" != "null" ] && [ "$temp_output" != "" ]; then
-                if [ -n "$status_mapper" ]; then
-                    echo "$temp_output" | awk "$status_mapper"
-                else
-                    echo "$temp_output" | awk 'BEGIN {FS="\t"; OFS="\t"} {
-                        for (i=1; i<=NF; i++) {
-                            printf "%-18s  ", $i
-                        }
-                        print ""
-                    }'
-                fi
+            if [ -n "$status_mapper" ]; then
+                echo "$temp_output" | awk "$status_mapper"
+            else
+                echo "$temp_output" | awk 'BEGIN {FS="\t"; OFS="\t"} {
+                    for (i=1; i<=NF; i++) {
+                        printf "%-18s  ", $i
+                    }
+                    print ""
+                }'
             fi
         fi
         ;;
     esac
-    
+
     log_result "${profile:-}" "${region:-}" "$service_name" "$operation" "$result" "$format"
 }
 
-# 通用的列表操作
-generic_list() {
-    local service=$1
-    local api_action=$2
-    local service_name=$3
-    local format=${4:-human}
-    local table_header=$5
-    local jq_filter=$6
-    local status_mapper=${7:-""}
-    local empty_message=${8:-"没有找到资源。"}
-    local title=${9:-"列出资源："}
-    
-    local result
-    local api_args=()
-    
-    if [ -n "${region:-}" ]; then
-        api_args+=("--region" "$region")
-    fi
-    
-    if ! result=$(call_tencent_api "$service" "$api_action" "${api_args[@]}"); then
-        echo "错误：无法获取资源列表。请检查您的凭证和权限。" >&2
-        return 1
-    fi
-    
-    format_output "$result" "$format" "$service_name" "list" "$table_header" "$jq_filter" "$status_mapper" "$empty_message" "$title"
-}
-
-# 通用的创建操作
-generic_create() {
-    local service=$1
-    local api_action=$2
-    local service_name=$3
-    local resource_name=$4
-    shift 4
-    local extra_args=("$@")
-    
-    echo "创建 $service_name 资源："
-    
-    local result
-    local api_args=()
-    
-    api_args+=("${extra_args[@]}")
-    
-    result=$(call_tencent_api "$service" "$api_action" "${api_args[@]}")
-    local ret=$?
-    
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "$service_name" "create" "$result"
-    else
-        echo "错误：创建失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
-}
-
-# 通用的更新操作
-generic_update() {
-    local service=$1
-    local api_action=$2
-    local service_name=$3
-    local resource_id=$4
-    local new_name=$5
-    shift 5
-    local extra_args=("$@")
-    
-    echo "更新 $service_name 资源："
-    
-    local result
-    local api_args=()
-    
-    api_args+=("${extra_args[@]}")
-    
-    result=$(call_tencent_api "$service" "$api_action" "${api_args[@]}")
-    local ret=$?
-    
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "$service_name" "update" "$result"
-    else
-        echo "错误：更新失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
-}
-
-# 通用的删除操作
-generic_delete() {
-    local service=$1
-    local api_action=$2
-    local service_name=$3
-    local resource_id=$4
-    local resource_type=$5
-    shift 5
-    local extra_args=("$@")
-    
-    echo "警告：您即将删除 $service_name $resource_type：$resource_id"
-    read -r -p "请输入 'YES' 以确认删除操作: " confirm
-    
-    if [ "$confirm" != "YES" ]; then
-        echo "操作已取消。"
-        return 1
-    fi
-    
-    echo "删除 $service_name $resource_type："
-    
-    local result
-    local api_args=()
-    
-    api_args+=("${extra_args[@]}")
-    
-    result=$(call_tencent_api "$service" "$api_action" "${api_args[@]}")
-    local ret=$?
-    
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_delete_operation "${profile:-}" "$region" "$service_name" "$resource_id" "$resource_type" "成功"
-        log_result "${profile:-}" "$region" "$service_name" "delete" "$result"
-    else
-        echo "错误：删除失败。" >&2
-        echo "$result" >&2
-        log_delete_operation "${profile:-}" "$region" "$service_name" "$resource_id" "$resource_type" "失败"
-        return 1
-    fi
-}
-
-# 状态映射辅助函数
-map_status() {
-    local field_index=$1
-    shift
-    local mapping_rules="$*"
-    
-    local awk_script="BEGIN {FS=\"\\t\"; OFS=\"\\t\"}
-    {
-        status = \$$field_index;"
-    
-    IFS=',' read -ra RULES <<< "$mapping_rules"
-    for rule in "${RULES[@]}"; do
-        IFS=':' read -ra PARTS <<< "$rule"
-        local from="${PARTS[0]}"
-        local to="${PARTS[1]}"
-        awk_script+="
-        if (status == \"$from\") status = \"$to\";"
-    done
-    
-    awk_script+="
-        print
-    }"
-    
-    echo "$awk_script"
-}
-
-# 验证必需参数
-validate_required_params() {
-    local params=("$@")
-    local error_msg="${params[-1]}"
-    
-    if [[ "$error_msg" == *" "* ]]; then
-        unset 'params[-1]'
-    else
-        error_msg="错误：缺少必需参数。"
-    fi
-    
-    for param in "${params[@]}"; do
-        if [ -z "$param" ]; then
-            echo "$error_msg" >&2
-            return 1
-        fi
-    done
-    
-    return 0
-}
-
-# 确认操作
+# 确认操作（y/Y/yes 均视为确认）
+# 用法: confirm_action <message>
 confirm_action() {
     local message=$1
     echo "警告：$message"
-    read -r -p "请输入 'YES' 以确认操作: " confirm
+    read -r -p "确认操作？[y/N] " confirm
 
-    if [ "$confirm" != "YES" ]; then
+    if [[ ! "$confirm" =~ ^([yY]|[yY][eE][sS])$ ]]; then
         echo "操作已取消。"
         return 1
     fi
@@ -280,14 +206,15 @@ confirm_action() {
     return 0
 }
 
-# 使用 fzf 选择选项（如果可用）
+# fzf 交互选择（多选时返回多行）
+# 用法: select_with_fzf <提示语> <候选行> [true]
 select_with_fzf() {
     local prompt=$1
     local options=$2
     local multiselect=${3:-false}
 
     if ! command -v fzf >/dev/null 2>&1; then
-        echo "错误：fzf 未安装。" >&2
+        echo "错误：需要交互式选择，但未安装 fzf。" >&2
         return 1
     fi
 
@@ -296,11 +223,8 @@ select_with_fzf() {
         return 1
     fi
 
-    local fzf_cmd="echo -e '$options' | fzf --height 40% --reverse --prompt='$prompt > '"
+    local fzf_args=(--height 40% --reverse --prompt "${prompt} > ")
+    [ "$multiselect" = true ] && fzf_args+=(--multi)
 
-    if [ "$multiselect" = true ]; then
-        fzf_cmd="$fzf_cmd --multi"
-    fi
-
-    eval "$fzf_cmd"
+    printf '%s\n' "$options" | fzf "${fzf_args[@]}"
 }

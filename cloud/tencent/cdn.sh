@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # -*- coding: utf-8 -*-
 
-# CDN (内容分发网络) 相关函数
+# CDN（内容分发网络）：加速域名管理、刷新预热、访问日志下载链接
+
+CDN_PAGE_SIZE=100
 
 # 加载基础框架
 # shellcheck source=/dev/null
@@ -9,358 +11,394 @@
 
 show_cdn_help() {
     echo "CDN (内容分发网络) 操作："
-    echo "  list [format]                           - 列出 CDN 域名"
-    echo "  add <域名> <服务类型> <源站信息>          - 添加 CDN 域名"
-    echo "  delete <域名>                           - 删除 CDN 域名"
-    echo "  start <域名>                            - 启用 CDN 域名"
-    echo "  stop <域名>                             - 停用 CDN 域名"
-    echo "  config <域名> [配置参数...]              - 修改域名配置"
-    echo "  logs <域名> [日期]                       - 查看域名日志"
-    echo "  purge-url <URL列表>                     - 预热URL缓存"
-    echo "  purge-path <路径列表>                   - 预热路径缓存"
+    echo "  get [format]                       - 列出加速域名（json/tsv/human）"
+    echo "  add <域名> <源站地址> [业务类型]    - 添加加速域名；业务类型 web/download/media，默认 web"
+    echo "  del [域名]                         - 删除加速域名（不传域名则 fzf 选择）"
+    echo "  get-detail [域名] [format]         - 查看域名详细配置（DescribeDomainsConfig）"
+    echo "  set <域名> <配置路径> <值>          - 修改单个配置项（ModifyDomainConfig），如 Https.Switch on"
+    echo "  start [域名]                       - 启用加速域名"
+    echo "  stop [域名]                        - 停用加速域名"
+    echo "  refresh <URL...>                   - URL 刷新（PurgeUrlsCache）"
+    echo "  prefetch <URL...>                  - URL 预热（PushUrlsCache）"
+    echo "  logs [域名] [天数] [format]         - 访问日志下载链接，默认最近 1 天（北京时间）"
     echo
     echo "示例："
-    echo "  $0 cdn list"
-    echo "  $0 cdn list json"
-    echo "  $0 cdn add www.example.com web [\"origin.example.com\"]"
-    echo "  $0 cdn delete www.example.com"
-    echo "  $0 cdn start www.example.com"
-    echo "  $0 cdn stop www.example.com"
-    echo "  $0 cdn purge-url https://www.example.com/index.html"
-    echo "  $0 cdn purge-path https://www.example.com/images/"
+    echo "  $0 cdn get"
+    echo "  $0 cdn get json | jq '.Domains[].Domain'"
+    echo "  $0 cdn add static.example.com origin.example.com web"
+    echo "  $0 cdn add img.example.com 203.0.113.10"
+    echo "  $0 cdn get-detail static.example.com"
+    echo "  $0 cdn set static.example.com Https.Switch on"
+    echo "  $0 cdn stop static.example.com"
+    echo "  $0 cdn refresh https://static.example.com/a.js https://static.example.com/b.css"
+    echo "  $0 cdn prefetch https://static.example.com/big.zip"
+    echo "  $0 cdn logs static.example.com 7"
+    echo
+    echo "注意：域名参数不传时用 fzf 交互选择；logs 的天数为 1-30，仅支持最近 30 天。"
 }
 
 handle_cdn_commands() {
-    local operation=${1:-list}
+    local operation=${1:-get}
     shift
 
-    case "$operation" in
-    list) cdn_list "$@" ;;
+    case "${operation}" in
+    get) cdn_list "$@" ;;
     add) cdn_add "$@" ;;
-    delete) cdn_delete "$@" ;;
+    del) cdn_delete "$@" ;;
+    get-detail) cdn_detail "$@" ;;
+    set) cdn_update "$@" ;;
     start) cdn_start "$@" ;;
     stop) cdn_stop "$@" ;;
-    config) cdn_config "$@" ;;
+    refresh) cdn_refresh "$@" ;;
+    prefetch) cdn_prefetch "$@" ;;
     logs) cdn_logs "$@" ;;
-    purge-url) cdn_purge_url "$@" ;;
-    purge-path) cdn_purge_path "$@" ;;
-    help) show_cdn_help ;;
+    help | -h | --help) show_cdn_help ;;
     *)
-        echo "错误：未知的 CDN 操作：$operation" >&2
+        echo "错误：未知的 CDN 操作：${operation}" >&2
         show_cdn_help
-        exit 1
+        return 1
         ;;
     esac
 }
 
-# CDN 域名列表
-cdn_list() {
-    local format=${1:-human}
-    local result
+# ---------- 内部工具 ----------
 
-    result=$(call_tencent_api cdn DescribeDomains)
-    if [ $? -ne 0 ]; then
+# 分页拉取全量域名（DescribeDomains 单页上限 1000，这里按 100 翻页）
+# 契约: stdout 为 {"Domains":[...],"TotalNumber":N}；失败返回 1 且不污染 stdout
+_cdn_all_domains() {
+    local offset=0 merged='{"Domains":[],"TotalNumber":0}' page total
+    while :; do
+        if ! page=$(call_tencent_api cdn DescribeDomains --Offset "${offset}" --Limit "${CDN_PAGE_SIZE}" 2>&1); then
+            echo "${page}" >&2
+            return 1
+        fi
+        merged=$(jq -c --argjson p "${page}" \
+            '.Domains += ($p.Domains // []) | .TotalNumber = ($p.TotalNumber // 0)' <<<"${merged}")
+        total=$(jq -r '.TotalNumber // 0' <<<"${merged}")
+        offset=$((offset + CDN_PAGE_SIZE))
+        [ "${offset}" -ge "${total}" ] && break
+    done
+    echo "${merged}"
+}
+
+# 解析域名（已给出直通，否则 fzf 选择），stdout 只有域名
+# 说明: 选择列表走单次调用（Limit 1000 为接口上限），get 列表才做全量翻页
+# 用法: domain=$(_cdn_resolve_domain <当前值> <提示语>) || return 1
+_cdn_resolve_domain() {
+    resolve_resource_id "$1" "${2:-选择 CDN 域名}" "错误：没有找到 CDN 域名。" \
+        '.Domains[]? | "\(.Domain) (\(.Status) \(.ServiceType))"' \
+        -- cdn DescribeDomains --Offset 0 --Limit 1000
+}
+
+# 查询单个域名的配置详情
+# 用法: cfg=$(_cdn_domain_config <域名>) || return 1
+_cdn_domain_config() {
+    local domain=$1 filters result
+    filters=$(jq -nc --arg d "${domain}" '[{Name: "domain", Value: [$d]}]')
+    if ! result=$(call_tencent_api cdn DescribeDomainsConfig \
+        --Offset 0 --Limit 1 --Filters "${filters}" 2>/dev/null); then
+        echo "错误：无法获取域名 ${domain} 的配置。请检查您的凭证和权限。" >&2
+        return 1
+    fi
+    if [ "$(jq -r '.TotalNumber // 0' <<<"${result}")" = "0" ]; then
+        echo "错误：CDN 域名 ${domain} 不存在。" >&2
+        return 1
+    fi
+    jq -c '.Domains[0]' <<<"${result}"
+}
+
+# 源站类型：IPv4 字面量走 ip，其余按域名
+_cdn_origin_type() {
+    if [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo "ip"
+    else
+        echo "domain"
+    fi
+}
+
+# 北京时(UTC+8)的 N 天前日期，格式 YYYY-MM-DD
+# 说明: CDN 日志包文件名与 API 的 StartTime/EndTime 同为北京时间（返回示例 LogName 2019090423
+#       对应 StartTime 2019-09-04 23:00:00），故不做 UTC 偏移；固定 TZ 避免本机时区影响
+_cdn_day_ago() {
+    local days=$1
+    if TZ=Asia/Shanghai date -v-"${days}"d +%F >/dev/null 2>&1; then
+        TZ=Asia/Shanghai date -v-"${days}"d +%F
+    else
+        TZ=Asia/Shanghai date -d "${days} days ago" +%F
+    fi
+}
+
+# 分页拉取域名某个时间段的日志清单
+# 用法: _cdn_all_logs <域名> <开始时间> <结束时间>
+# 契约: stdout 为 {"DomainLogs":[...],"TotalCount":N}；失败返回 1 且不污染 stdout
+_cdn_all_logs() {
+    local domain=$1 start_time=$2 end_time=$3
+    local offset=0 merged='{"DomainLogs":[],"TotalCount":0}' page total
+    while :; do
+        if ! page=$(call_tencent_api cdn DescribeCdnDomainLogs \
+            --Domain "${domain}" --StartTime "${start_time}" --EndTime "${end_time}" \
+            --Offset "${offset}" --Limit "${CDN_PAGE_SIZE}" 2>&1); then
+            echo "${page}" >&2
+            return 1
+        fi
+        merged=$(jq -c --argjson p "${page}" \
+            '.DomainLogs += ($p.DomainLogs // []) | .TotalCount = ($p.TotalCount // 0)' <<<"${merged}")
+        total=$(jq -r '.TotalCount // 0' <<<"${merged}")
+        offset=$((offset + CDN_PAGE_SIZE))
+        [ "${offset}" -ge "${total}" ] && break
+    done
+    echo "${merged}"
+}
+
+_CDN_LIST_HEADER="域名\t状态\tCNAME\t业务类型\t创建时间"
+_CDN_LIST_JQ='.Domains[]? | [.Domain, .Status, (if (.Cname // "") == "" then "-" else .Cname end), .ServiceType, .CreateTime] | @tsv'
+_CDN_LIST_AKW='BEGIN {FS="\t"} NF == 0 {next} {printf "%-34s  %-9s  %-44s  %-9s  %s\n", $1, $2, $3, $4, $5}'
+_CDN_LIST_HUMAN_HEADER="域名                               状态       CNAME                                        业务类型   创建时间"
+
+# ---------- 域名 ----------
+
+cdn_list() {
+    local format=${1:-human} result
+
+    if ! is_output_format "${format}"; then
+        echo "错误：不支持的输出格式：${format}（可选 json/tsv/human）。" >&2
+        return 1
+    fi
+    if ! result=$(_cdn_all_domains); then
         echo "错误：无法获取 CDN 域名列表。请检查您的凭证和权限。" >&2
         return 1
     fi
 
-    case "$format" in
-    json)
-        echo "$result"
-        ;;
-    tsv)
-        echo -e "Domain\tStatus\tCname\tCdnSslSwitch"
-        echo "$result" | jq -r '.Response.Domains[]? |
-            [
-                .Domain,
-                .Status,
-                .Cname,
-                .CdnSsl.Switch
-            ] | @tsv'
-        ;;
-    human | *)
-        echo "列出 CDN 域名："
-        local temp_output
-        temp_output=$(echo "$result" | jq -r '.Response.Domains[]? |
-            [
-                .Domain,
-                .Status,
-                .Cname,
-                .CdnSsl.Switch
-            ] | @tsv')
+    format_output "${result}" "${format}" "cdn" "get" \
+        "${_CDN_LIST_HEADER}" "${_CDN_LIST_JQ}" "${_CDN_LIST_AKW}" \
+        "没有找到 CDN 域名。" \
+        "CDN 加速域名（共 $(jq -r '.TotalNumber // 0' <<<"${result}") 个）：" \
+        "${_CDN_LIST_HUMAN_HEADER}"
+}
 
-        local count
-        if [ -n "$temp_output" ] && [ "$temp_output" != "null" ] && [ "$temp_output" != "" ]; then
-            count=$(echo "$temp_output" | grep -c . || echo "0")
-        else
-            count="0"
-        fi
+cdn_add() {
+    local domain=$1 origin=$2 service_type=${3:-web}
+    local origin_type origin_json
 
-        if [ "$count" = "0" ] || [ -z "$count" ]; then
-            echo "没有找到 CDN 域名。"
-        else
-            echo -e "Domain\t\t\tStatus\t\tCname\t\t\tCdnSslSwitch"
-            echo "$temp_output" | awk 'BEGIN {FS="\t"; OFS="\t"} {
-                printf "%-25s  %-12s  %-20s  %s\n", $1, $2, $3, $4
-            }'
-        fi
+    if [ -z "${domain}" ] || [ -z "${origin}" ]; then
+        echo "错误：需要提供域名和源站地址。" >&2
+        echo "用法：$0 cdn add <域名> <源站地址> [web|download|media]" >&2
+        return 1
+    fi
+    case "${service_type}" in
+    web | download | media) ;;
+    *)
+        echo "错误：业务类型只能是 web/download/media，收到：${service_type}" >&2
+        return 1
         ;;
     esac
 
-    log_result "${profile:-}" "${region:-}" "cdn" "list" "$result" "$format"
+    origin_type=$(_cdn_origin_type "${origin}")
+    origin_json=$(jq -nc --arg o "${origin}" --arg t "${origin_type}" \
+        '{Origins: [$o], OriginType: $t}')
+
+    echo "添加 CDN 加速域名：${domain}（源站 ${origin}，类型 ${origin_type}，业务 ${service_type}）"
+    call_api_logged "cdn" "add" "错误：添加加速域名 ${domain} 失败。" -- \
+        cdn AddCdnDomain \
+        --Domain "${domain}" \
+        --ServiceType "${service_type}" \
+        --Origin "${origin_json}"
 }
 
-# 添加 CDN 域名
-cdn_add() {
-    local domain=$1
-    local service_type=$2
-    local origin=$3
-
-    if [ -z "$domain" ] || [ -z "$service_type" ] || [ -z "$origin" ]; then
-        echo "错误：需要提供域名、服务类型和源站信息。" >&2
-        echo "用法：$0 cdn add <域名> <服务类型> <源站信息>" >&2
-        echo "示例：$0 cdn add www.example.com web '[{\"Domain\":\"origin.example.com\",\"Origins\":[\"origin.example.com\"],\"BackupOrigins\":[],\"OriginType\":\"domain\",\"BackupOriginType\":\"domain\",\"ServerName\":\"origin.example.com\",\"CosPrivateAccess\":\"off\",\"OriginPullProtocol\":\"http\"}]'" >&2
-        return 1
-    fi
-
-    echo "添加 CDN 域名：$domain"
-
-    local result
-    # 构建请求参数
-    local origins_json="{\"Domain\":\"$domain\",\"ServiceType\":\"$service_type\",\"Origin\":{\"Origins\":[$origin],\"OriginType\":\"domain\",\"ServerName\":\"$origin\",\"CosPrivateAccess\":\"off\",\"OriginPullProtocol\":\"http\"}}"
-
-    result=$(call_tencent_api cdn AddCdnDomain $origins_json)
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "add" "$result"
-    else
-        echo "错误：添加失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
-}
-
-# 删除 CDN 域名
 cdn_delete() {
-    local domain=$1
+    local domain
+    domain=$(_cdn_resolve_domain "$1" "选择要删除的 CDN 域名") || return 1
 
-    if [ -z "$domain" ]; then
-        echo "错误：需要提供域名。" >&2
-        echo "用法：$0 cdn delete <域名>" >&2
-        return 1
-    fi
+    confirm_action "删除 CDN 加速域名 ${domain}，删除后该域名立即停止加速且不可恢复" || return 1
 
-    echo "删除 CDN 域名：$domain"
-
-    local result
-    result=$(call_tencent_api cdn DeleteCdnDomain --Domains "[\"$domain\"]" --ForceRedirect "off")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "delete" "$result"
-    else
-        echo "错误：删除失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    echo "删除 CDN 加速域名：${domain}"
+    call_api_del_logged "cdn" "${domain}" "CDN域名" "错误：删除加速域名 ${domain} 失败。" -- \
+        cdn DeleteCdnDomain --Domain "${domain}"
 }
 
-# 启用 CDN 域名
 cdn_start() {
-    local domain=$1
+    local domain
+    domain=$(_cdn_resolve_domain "$1" "选择要启用的 CDN 域名") || return 1
 
-    if [ -z "$domain" ]; then
-        echo "错误：需要提供域名。" >&2
-        echo "用法：$0 cdn start <域名>" >&2
-        return 1
-    fi
-
-    echo "启用 CDN 域名：$domain"
-
-    local result
-    result=$(call_tencent_api cdn StartCdnDomain --Domains "[\"$domain\"]")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "start" "$result"
-    else
-        echo "错误：启用失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    echo "启用 CDN 加速域名：${domain}"
+    call_api_logged "cdn" "start" "错误：启用加速域名 ${domain} 失败。" -- \
+        cdn StartCdnDomain --Domain "${domain}"
 }
 
-# 停用 CDN 域名
 cdn_stop() {
-    local domain=$1
+    local domain
+    domain=$(_cdn_resolve_domain "$1" "选择要停用的 CDN 域名") || return 1
 
-    if [ -z "$domain" ]; then
-        echo "错误：需要提供域名。" >&2
-        echo "用法：$0 cdn stop <域名>" >&2
-        return 1
-    fi
-
-    echo "停用 CDN 域名：$domain"
-
-    local result
-    result=$(call_tencent_api cdn StopCdnDomain --Domains "[\"$domain\"]")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "stop" "$result"
-    else
-        echo "错误：停用失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    echo "停用 CDN 加速域名：${domain}"
+    call_api_logged "cdn" "stop" "错误：停用加速域名 ${domain} 失败。" -- \
+        cdn StopCdnDomain --Domain "${domain}"
 }
 
-# 修改域名配置
-cdn_config() {
-    local domain=$1
-    shift
+cdn_detail() {
+    local domain_arg=$1 format=${2:-human} domain cfg
 
-    if [ -z "$domain" ]; then
-        echo "错误：需要提供域名。" >&2
-        echo "用法：$0 cdn config <域名> [配置参数...]" >&2
+    if is_output_format "${domain_arg}"; then
+        format=${domain_arg}
+        domain_arg=""
+    fi
+    if ! is_output_format "${format}"; then
+        echo "错误：不支持的输出格式：${format}（可选 json/tsv/human）。" >&2
         return 1
     fi
 
-    echo "修改 CDN 域名配置：$domain"
-    echo "注意：此功能需要详细的配置参数，请根据实际需求调整。"
+    domain=$(_cdn_resolve_domain "${domain_arg}" "选择要查看配置的 CDN 域名") || return 1
+    cfg=$(_cdn_domain_config "${domain}") || return 1
 
-    # 这里可以进一步扩展以接受特定的配置参数
-    local result
-    result=$(call_tencent_api cdn UpdateDomainConfig --Domain "$domain")
-    local ret=$?
+    case "${format}" in
+    json) echo "${cfg}" | jq '.' ;;
+    tsv)
+        echo "${cfg}" | jq -r '
+            "域名\t\(.Domain)",
+            "状态\t\(.Status)",
+            "CNAME\t\(.Cname // "-")",
+            "业务类型\t\(.ServiceType)",
+            "加速区域\t\(.Area // "-")",
+            "源站\t\((.Origin.Origins // []) | join(", "))",
+            "源站类型\t\(.Origin.OriginType // "-")",
+            "回源协议\t\(.Origin.OriginPullProtocol // "-")",
+            "HTTPS\t\(.Https.Switch // "-")",
+            "证书ID\t\(.Https.CertInfo.CertId // "-")",
+            "强制跳转\t\(.ForceRedirect.Switch // "-")",
+            "IPv6\t\(.Ipv6.Switch // "-")",
+            "QUIC\t\(.Quic.Switch // "-")",
+            "创建时间\t\(.CreateTime // "-")",
+            "更新时间\t\(.UpdateTime // "-")"
+        '
+        ;;
+    human)
+        echo "CDN 域名配置：${domain}"
+        echo "${cfg}" | jq -r '
+            "  状态      : \(.Status // "-")",
+            "  CNAME     : \(.Cname // "-")",
+            "  业务类型  : \(.ServiceType // "-")   加速区域: \(.Area // "-")",
+            "  源站      : \((.Origin.Origins // []) | join(", ")) [\(.Origin.OriginType // "-")]",
+            "  回源协议  : \(.Origin.OriginPullProtocol // "-")",
+            "  HTTPS     : \(.Https.Switch // "-")\(if (.Https.CertInfo.CertId // "") == "" then "" else "  证书: \(.Https.CertInfo.CertId)" end)",
+            "  强制跳转  : \(.ForceRedirect.Switch // "-")",
+            "  IPv6/QUIC : \(.Ipv6.Switch // "-") / \(.Quic.Switch // "-")",
+            "  创建时间  : \(.CreateTime // "-")",
+            "  更新时间  : \(.UpdateTime // "-")"
+        '
+        ;;
+    esac
 
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "config" "$result"
-    else
-        echo "错误：配置失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    log_result "${profile:-}" "${region:-}" "cdn" "get-detail" "${cfg}" "${format}"
 }
 
-# 查看域名日志
+# ---------- 刷新 / 预热 ----------
+
+# 校验 URL 列表非空且为 http(s) 绝对地址
+_cdn_validate_urls() {
+    local url
+    for url in "$@"; do
+        if [[ ! "${url}" =~ ^https?://[^[:space:]]+$ ]]; then
+            echo "错误：URL 必须以 http:// 或 https:// 开头：${url}" >&2
+            return 1
+        fi
+    done
+}
+
+cdn_refresh() {
+    local urls_json
+    if [ $# -eq 0 ]; then
+        echo "错误：需要提供至少一个 URL。" >&2
+        echo "用法：$0 cdn refresh <URL...>" >&2
+        return 1
+    fi
+    _cdn_validate_urls "$@" || return 1
+
+    urls_json=$(jq -nc '$ARGS.positional' --args "$@")
+    echo "刷新 CDN 缓存（$# 个 URL）："
+    call_api_logged "cdn" "refresh" "错误：URL 刷新失败。" -- \
+        cdn PurgeUrlsCache --Urls "${urls_json}"
+}
+
+cdn_prefetch() {
+    local urls_json
+    if [ $# -eq 0 ]; then
+        echo "错误：需要提供至少一个 URL。" >&2
+        echo "用法：$0 cdn prefetch <URL...>" >&2
+        return 1
+    fi
+    _cdn_validate_urls "$@" || return 1
+
+    urls_json=$(jq -nc '$ARGS.positional' --args "$@")
+    echo "预热 CDN 内容（$# 个 URL）："
+    call_api_logged "cdn" "prefetch" "错误：URL 预热失败。" -- \
+        cdn PushUrlsCache --Urls "${urls_json}"
+}
+
+# ---------- 日志 ----------
+
 cdn_logs() {
-    local domain=$1
-    local date=$2
+    local domain_arg=$1 days=${2:-1} format=${3:-human}
+    local domain start_day end_day result
 
-    if [ -z "$domain" ]; then
-        echo "错误：需要提供域名。" >&2
-        echo "用法：$0 cdn logs <域名> [日期]" >&2
+    if ! is_output_format "${format}"; then
+        echo "错误：不支持的输出格式：${format}（可选 json/tsv/human）。" >&2
+        return 1
+    fi
+    case "${days}" in
+    '' | *[!0-9]*)
+        echo "错误：天数必须是 1-30 的整数，收到：${days}" >&2
+        return 1
+        ;;
+    esac
+    if [ "${days}" -lt 1 ] || [ "${days}" -gt 30 ]; then
+        echo "错误：天数必须在 1-30 之间（接口仅保留最近 30 天日志）。" >&2
         return 1
     fi
 
-    echo "获取 CDN 域名日志：$domain, 日期: ${date:-今天}"
+    domain=$(_cdn_resolve_domain "${domain_arg}" "选择要查日志的 CDN 域名") || return 1
 
-    local result
-    local params="--Domain $domain"
-    if [ -n "$date" ]; then
-        params="$params --Date $date"
-    fi
+    start_day=$(_cdn_day_ago "${days}")
+    end_day=$(_cdn_day_ago "$((days - 1))")
 
-    result=$(call_tencent_api cdn DescribeCdnDomainLogs $params)
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "logs" "$result"
-    else
-        echo "错误：获取日志失败。" >&2
-        echo "$result" >&2
+    echo "CDN 访问日志：${domain}，${start_day} ~ ${end_day}（北京时间）" >&2
+    if ! result=$(_cdn_all_logs "${domain}" "${start_day} 00:00:00" "${end_day} 23:59:59"); then
+        echo "错误：获取访问日志清单失败。请检查您的凭证和权限。" >&2
         return 1
     fi
+
+    format_output "${result}" "${format}" "cdn" "logs" \
+        "开始时间\t结束时间\t文件名\t大小(字节)\t区域\t下载链接" \
+        '.DomainLogs[]? | [.StartTime, .EndTime, .LogName, (.FileSize // 0), (.Area // "-"), .LogPath] | @tsv' \
+        'BEGIN {FS="\t"} NF == 0 {next} {printf "%-20s  %-20s  %-40s  %-12s  %-9s  %s\n", $1, $2, $3, $4, $5, $6}' \
+        "该时间段没有访问日志。" \
+        "访问日志包（共 $(jq -r '.TotalCount // 0' <<<"${result}") 个，链接 1 天内有效）：" \
+        "开始时间             结束时间             文件名                                   大小(字节)   区域      下载链接"
 }
 
-# 预热URL缓存
-cdn_purge_url() {
-    local urls=("$@")
+# 修改单个配置项（ModifyDomainConfig 的 Route + Value 形式）
+# 用法: set <域名> <配置路径> <值>
+# 要点: Value 必须是 JSON，且固定包一层 {"update": ...}；纯量文本自动当字符串
+cdn_update() {
+    local domain_arg=$1 route=$2 value=$3
+    local domain value_json
 
-    if [ ${#urls[@]} -eq 0 ]; then
-        echo "错误：需要提供至少一个URL。" >&2
-        echo "用法：$0 cdn purge-url <URL1> [URL2...]" >&2
+    if [ -z "${route}" ] || [ -z "${value}" ]; then
+        echo "错误：需要域名、配置路径与值。" >&2
+        echo "用法：$0 cdn set <域名> <配置路径> <值>" >&2
+        echo "示例：$0 cdn set static.example.com Https.Switch on" >&2
+        echo "      配置路径见 https://cloud.tencent.com/document/product/228/41116" >&2
         return 1
     fi
 
-    echo "预热URL缓存："
-    for url in "${urls[@]}"; do
-        echo "  $url"
-    done
+    domain=$(_cdn_resolve_domain "${domain_arg}" "选择要修改配置的 CDN 域名") || return 1
 
-    # 构建URL列表JSON
-    local urls_json="["
-    local first=true
-    for url in "${urls[@]}"; do
-        if [ "$first" = true ]; then
-            urls_json="$urls_json\"$url\""
-            first=false
-        else
-            urls_json="$urls_json,\"$url\""
-        fi
-    done
-    urls_json="$urls_json]"
-
-    local result
-    result=$(call_tencent_api cdn PurgeUrlsCache --Urls "$urls_json")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "purge-url" "$result"
+    # 能解析为 JSON 就按原类型传，否则当字符串（on/off 等）
+    if printf '%s' "${value}" | jq -e . >/dev/null 2>&1; then
+        value_json=$(jq -nc --argjson v "${value}" '{update: $v}')
     else
-        echo "错误：预热失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
-}
-
-# 预热路径缓存
-cdn_purge_path() {
-    local paths=("$@")
-
-    if [ ${#paths[@]} -eq 0 ]; then
-        echo "错误：需要提供至少一个路径。" >&2
-        echo "用法：$0 cdn purge-path <路径1> [路径2...]" >&2
-        return 1
+        value_json=$(jq -nc --arg v "${value}" '{update: $v}')
     fi
 
-    echo "预热路径缓存："
-    for path in "${paths[@]}"; do
-        echo "  $path"
-    done
-
-    # 构建路径列表JSON
-    local paths_json="["
-    local first=true
-    for path in "${paths[@]}"; do
-        if [ "$first" = true ]; then
-            paths_json="$paths_json\"$path\""
-            first=false
-        else
-            paths_json="$paths_json,\"$path\""
-        fi
-    done
-    paths_json="$paths_json]"
-
-    local result
-    result=$(call_tencent_api cdn PurgePathCache --Paths "$paths_json" --FlushType "flush")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "cdn" "purge-path" "$result"
-    else
-        echo "错误：预热失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    confirm_action "修改 ${domain} 的配置 ${route} -> ${value}" || return 1
+    call_api_logged "cdn" "set" "错误：修改域名配置失败。" -- \
+        cdn ModifyDomainConfig --Domain "${domain}" --Route "${route}" --Value "${value_json}"
 }

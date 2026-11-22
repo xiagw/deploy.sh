@@ -1,358 +1,308 @@
 #!/usr/bin/env bash
 # -*- coding: utf-8 -*-
 
-# SSL (SSL证书) 相关函数
+# SSL 证书（腾讯云 SSL）：证书列表、申请、上传、删除、部署
+
+SSL_PAGE_SIZE=100
 
 # 加载基础框架
 # shellcheck source=/dev/null
 [ -f "${SCRIPT_DIR}/base_service.sh" ] && source "${SCRIPT_DIR}/base_service.sh"
 
 show_ssl_help() {
-    echo "SSL (SSL证书) 操作："
-    echo "  list [format]                           - 列出 SSL 证书"
-    echo "  describe <证书ID>                       - 获取证书详细信息"
-    echo "  create <域名> [项目ID]                  - 申请 SSL 证书"
-    echo "  upload <证书公钥> <私钥> <别名>         - 上传 SSL 证书"
-    echo "  delete <证书ID>                         - 删除 SSL 证书"
-    echo "  deploy <证书ID> <资源类型> <资源ID>     - 部署 SSL 证书到资源"
-    echo "  download <证书ID> <目录>                - 下载 SSL 证书"
-    echo "  update-alias <证书ID> <别名>            - 更新证书别名"
+    echo "SSL (SSL 证书) 操作："
+    echo "  get [format]                       - 列出证书（json/tsv/human）"
+    echo "  get-detail [证书ID] [format]        - 查看证书详情（不传证书ID则 fzf 选择）"
+    echo "  add <域名...>                      - 申请免费 DV 证书（DNS_AUTO 验证，域名需托管在 DNSPod）"
+    echo "  set [<证书ID>] [<新别名>]          - 修改证书备注名（ModifyCertificateAlias）"
+    echo "  upload <证书文件> <私钥文件> [别名]  - 上传证书（PEM 原文，无需 base64）"
+    echo "  del [证书ID]                       - 删除证书（需确认）"
+    echo "  deploy [证书ID] <资源类型> <资源ID>  - 部署证书；资源类型 clb/cdn/waf/live/vod/teo 等"
     echo
     echo "示例："
-    echo "  $0 ssl list"
-    echo "  $0 ssl list json"
-    echo "  $0 ssl describe cert-123456"
-    echo "  $0 ssl create example.com"
-    echo "  $0 ssl upload /path/to/cert.crt /path/to/key.key \"我的证书\""
-    echo "  $0 ssl delete cert-123456"
-    echo "  $0 ssl deploy cert-123456 clb lb-123456"
-    echo "  $0 ssl download cert-123456 ./certs/"
-    echo "  $0 ssl update-alias cert-123456 \"新别名\""
+    echo "  $0 ssl get"
+    echo "  $0 ssl get json | jq '.Certificates[].CertificateId'"
+    echo "  $0 ssl get-detail Ls5xG3k6"
+    echo "  $0 ssl add example.com"
+    echo "  $0 ssl add example.com www.example.com"
+    echo "  $0 ssl upload ./fullchain.pem ./privkey.pem example-20261121"
+    echo "  $0 ssl deploy Ls5xG3k6 cdn static.example.com"
+    echo "  $0 ssl deploy Ls5xG3k6 clb lb-pk278gkq|lbl-2yju432e"
+    echo
+    echo "注意：资源ID 格式按资源类型不同，cdn 传域名（自动补 |on），clb 传「负载均衡ID|监听器ID」，"
+    echo "      SNI 监听器需到「负载均衡ID|监听器ID|域名」。证书ID 不传时用 fzf 选择。"
 }
 
 handle_ssl_commands() {
-    local operation=${1:-list}
+    local operation=${1:-get}
     shift
 
-    case "$operation" in
-    list) ssl_list "$@" ;;
-    describe) ssl_describe "$@" ;;
-    create) ssl_create "$@" ;;
+    case "${operation}" in
+    get) ssl_list "$@" ;;
+    get-detail) ssl_detail "$@" ;;
+    add) ssl_add "$@" ;;
+    set) ssl_set "$@" ;;
     upload) ssl_upload "$@" ;;
-    delete) ssl_delete "$@" ;;
+    del) ssl_delete "$@" ;;
     deploy) ssl_deploy "$@" ;;
-    download) ssl_download "$@" ;;
-    update-alias) ssl_update_alias "$@" ;;
-    help) show_ssl_help ;;
+    help | -h | --help) show_ssl_help ;;
     *)
-        echo "错误：未知的 SSL 操作：$operation" >&2
+        echo "错误：未知的 SSL 操作：${operation}" >&2
         show_ssl_help
-        exit 1
+        return 1
         ;;
     esac
 }
 
-# SSL 证书列表
+# ---------- 内部工具 ----------
+
+# 分页拉取全量证书（DescribeCertificates 单页上限 1000，这里按 100 翻页）
+# 契约: stdout 为 {"Certificates":[...],"TotalCount":N}；失败返回 1 且不污染 stdout
+_ssl_all_certs() {
+    local offset=0 merged='{"Certificates":[],"TotalCount":0}' page total
+    while :; do
+        if ! page=$(call_tencent_api ssl DescribeCertificates --Offset "${offset}" --Limit "${SSL_PAGE_SIZE}" 2>&1); then
+            echo "${page}" >&2
+            return 1
+        fi
+        merged=$(jq -c --argjson p "${page}" \
+            '.Certificates += ($p.Certificates // []) | .TotalCount = ($p.TotalCount // 0)' <<<"${merged}")
+        total=$(jq -r '.TotalCount // 0' <<<"${merged}")
+        offset=$((offset + SSL_PAGE_SIZE))
+        [ "${offset}" -ge "${total}" ] && break
+    done
+    echo "${merged}"
+}
+
+# 解析证书 ID（已给出直通，否则 fzf 选择），stdout 只有 CertificateId
+# 说明: 选择列表走单次调用（Limit 1000 为接口上限），get 列表才做全量翻页
+# 用法: id=$(_ssl_resolve_cert_id <当前值> <提示语>) || return 1
+_ssl_resolve_cert_id() {
+    resolve_resource_id "$1" "${2:-选择证书}" "错误：没有找到证书。" \
+        '.Certificates[]? | "\(.CertificateId) (\(if (.Domain // "") == "" then ((.CertSANs // [])[0] // "无域名") else .Domain end)) [\(.StatusName // .Status)]"' \
+        -- ssl DescribeCertificates --Offset 0 --Limit 1000
+}
+
+# 查询单个证书详情
+# 用法: info=$(_ssl_cert_info <证书ID>) || return 1
+_ssl_cert_info() {
+    local cert_id=$1 result
+    if ! result=$(call_tencent_api ssl DescribeCertificate --CertificateId "${cert_id}" 2>/dev/null); then
+        echo "错误：无法获取证书 ${cert_id} 的详情。请检查您的凭证和权限。" >&2
+        return 1
+    fi
+    echo "${result}" | jq -c '.'
+}
+
+_SSL_LIST_HEADER="证书ID\t域名\t状态\t到期时间\t来源"
+_SSL_LIST_JQ='.Certificates[]? | [
+    .CertificateId,
+    (if (.Domain // "") == "" then ((.CertSANs // [])[0] // "-") else .Domain end),
+    (.StatusName // (.Status | tostring)),
+    (if (.CertEndTime // "") == "" then "-" else .CertEndTime end),
+    (.From // "-")
+] | @tsv'
+_SSL_LIST_AKW='BEGIN {FS="\t"} NF == 0 {next} {printf "%-12s  %-38s  %-22s  %-20s  %s\n", $1, $2, $3, $4, $5}'
+_SSL_LIST_HUMAN_HEADER="证书ID       域名                                   状态                   到期时间             来源"
+
+# ---------- 证书 ----------
+
 ssl_list() {
-    local format=${1:-human}
-    local result
+    local format=${1:-human} result
 
-    result=$(call_tencent_api ssl DescribeCertificates)
-    if [ $? -ne 0 ]; then
-        echo "错误：无法获取 SSL 证书列表。请检查您的凭证和权限。" >&2
+    if ! is_output_format "${format}"; then
+        echo "错误：不支持的输出格式：${format}（可选 json/tsv/human）。" >&2
+        return 1
+    fi
+    if ! result=$(_ssl_all_certs); then
+        echo "错误：无法获取证书列表。请检查您的凭证和权限。" >&2
         return 1
     fi
 
-    case "$format" in
-    json)
-        echo "$result"
-        ;;
+    format_output "${result}" "${format}" "ssl" "get" \
+        "${_SSL_LIST_HEADER}" "${_SSL_LIST_JQ}" "${_SSL_LIST_AKW}" \
+        "没有找到证书。" \
+        "SSL 证书（共 $(jq -r '.TotalCount // 0' <<<"${result}") 张）：" \
+        "${_SSL_LIST_HUMAN_HEADER}"
+}
+
+ssl_detail() {
+    local cert_arg=$1 format=${2:-human} cert_id info
+
+    if is_output_format "${cert_arg}"; then
+        format=${cert_arg}
+        cert_arg=""
+    fi
+    if ! is_output_format "${format}"; then
+        echo "错误：不支持的输出格式：${format}（可选 json/tsv/human）。" >&2
+        return 1
+    fi
+
+    cert_id=$(_ssl_resolve_cert_id "${cert_arg}" "选择要查看的证书") || return 1
+    info=$(_ssl_cert_info "${cert_id}") || return 1
+
+    case "${format}" in
+    json) echo "${info}" | jq '.' ;;
     tsv)
-        echo -e "CertificateId\tAlias\tStatus\tType\tExpireTime"
-        echo "$result" | jq -r '.Response.Certificates[]? |
-            [
-                .CertificateId,
-                .Alias,
-                .Status,
-                .Type,
-                .ExpireTime
-            ] | @tsv'
+        echo "${info}" | jq -r '
+            "证书ID\t\(.CertificateId)",
+            "备注\t\(if (.Alias // "") == "" then "-" else .Alias end)",
+            "域名\t\(if (.Domain // "") == "" then "-" else .Domain end)",
+            "附加域名\t\((.CertSANs // []) | join(", ") | if . == "" then "-" else . end)",
+            "状态\t\(.StatusName // (.Status | tostring))",
+            "类型\t\(.CertificateType // "-")",
+            "产品\t\(.ProductZhName // "-")",
+            "来源\t\(.From // "-")",
+            "签发时间\t\(if (.CertBeginTime // "") == "" then "-" else .CertBeginTime end)",
+            "到期时间\t\(if (.CertEndTime // "") == "" then "-" else .CertEndTime end)",
+            "可部署\t\(.Deployable // false)"
+        '
         ;;
-    human | *)
-        echo "列出 SSL 证书："
-        local temp_output
-        temp_output=$(echo "$result" | jq -r '.Response.Certificates[]? |
-            [
-                .CertificateId,
-                .Alias,
-                .Status,
-                .Type,
-                .ExpireTime
-            ] | @tsv')
-
-        local count
-        if [ -n "$temp_output" ] && [ "$temp_output" != "null" ] && [ "$temp_output" != "" ]; then
-            count=$(echo "$temp_output" | grep -c . || echo "0")
-        else
-            count="0"
-        fi
-
-        if [ "$count" = "0" ] || [ -z "$count" ]; then
-            echo "没有找到 SSL 证书。"
-        else
-            echo -e "CertificateId\t\tAlias\t\tStatus\tType\tExpireTime"
-            echo "$temp_output" | awk 'BEGIN {FS="\t"; OFS="\t"} {
-                printf "%-25s  %-20s  %-8s  %-8s  %s\n", $1, $2, $3, $4, $5
-            }'
-        fi
+    human)
+        echo "证书详情：${cert_id}"
+        echo "${info}" | jq -r '
+            "  备注      : \(if (.Alias // "") == "" then "-" else .Alias end)",
+            "  域名      : \(if (.Domain // "") == "" then "-" else .Domain end)",
+            "  附加域名  : \((.CertSANs // []) | join(", ") | if . == "" then "-" else . end)",
+            "  状态      : \(.StatusName // (.Status | tostring))",
+            "  类型/产品 : \(.CertificateType // "-") / \(.ProductZhName // "-")",
+            "  来源      : \(.From // "-")",
+            "  签发时间  : \(if (.CertBeginTime // "") == "" then "-" else .CertBeginTime end)",
+            "  到期时间  : \(if (.CertEndTime // "") == "" then "-" else .CertEndTime end)",
+            "  可部署    : \(.Deployable // false)",
+            "  部署资源  : \((.BoundResource // []) | if length == 0 then "-" else join(", ") end)"
+        '
         ;;
     esac
 
-    log_result "${profile:-}" "${region:-}" "ssl" "list" "$result" "$format"
+    log_result "${profile:-}" "${region:-}" "ssl" "get-detail" "${info}" "${format}"
 }
 
-# 获取证书详细信息
-ssl_describe() {
-    local certificate_id=$1
-
-    if [ -z "$certificate_id" ]; then
-        echo "错误：需要提供证书ID。" >&2
-        echo "用法：$0 ssl describe <证书ID>" >&2
+ssl_add() {
+    local domain
+    if [ $# -eq 0 ]; then
+        echo "错误：需要提供至少一个域名。" >&2
+        echo "用法：$0 ssl add <域名...>" >&2
         return 1
     fi
 
-    echo "获取 SSL 证书详细信息：$certificate_id"
-
-    local result
-    result=$(call_tencent_api ssl DescribeCertificate --CertificateId "$certificate_id")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "ssl" "describe" "$result"
-    else
-        echo "错误：获取证书信息失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    for domain in "$@"; do
+        echo "申请免费 DV 证书：${domain}（DNS_AUTO 验证，需在 DNSPod 托管同账号域名）"
+        # 免费证书固定 PackageType=83（TrustAsia C1 DV Free），有效期 3 个月
+        call_api_logged "ssl" "add" "错误：申请证书 ${domain} 失败。" -- \
+            ssl ApplyCertificate \
+            --DvAuthMethod DNS_AUTO \
+            --DomainName "${domain}" \
+            --PackageType 83 \
+            --ValidityPeriod 3 \
+            --Alias "${domain}" || return 1
+    done
 }
 
-# 申请 SSL 证书
-ssl_create() {
-    local domain=$1
-    local project_id=${2:-0}
-
-    if [ -z "$domain" ]; then
-        echo "错误：需要提供域名。" >&2
-        echo "用法：$0 ssl create <域名> [项目ID]" >&2
-        return 1
-    fi
-
-    echo "申请 SSL 证书：$domain (项目ID: $project_id)"
-
-    local result
-    result=$(call_tencent_api ssl ApplyCertificate --Domains "[\"$domain\"]" --ProjectId "$project_id")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "ssl" "create" "$result"
-    else
-        echo "错误：申请证书失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
-}
-
-# 上传 SSL 证书
 ssl_upload() {
-    local certificate_content=$1
-    local private_key=$2
-    local alias_name=$3
+    local cert_file=$1 key_file=$2 alias_name=$3
+    local cert_content key_content
 
-    if [ -z "$certificate_content" ] || [ -z "$private_key" ] || [ -z "$alias_name" ]; then
-        echo "错误：需要提供证书公钥、私钥和别名。" >&2
-        echo "用法：$0 ssl upload <证书公钥> <私钥> <别名>" >&2
+    if [ -z "${cert_file}" ] || [ -z "${key_file}" ]; then
+        echo "错误：需要提供证书文件和私钥文件。" >&2
+        echo "用法：$0 ssl upload <证书文件> <私钥文件> [别名]" >&2
+        return 1
+    fi
+    if [ ! -f "${cert_file}" ]; then
+        echo "错误：证书文件不存在：${cert_file}" >&2
+        return 1
+    fi
+    if [ ! -f "${key_file}" ]; then
+        echo "错误：私钥文件不存在：${key_file}" >&2
         return 1
     fi
 
-    # 检查文件是否存在
-    if [ ! -f "$certificate_content" ]; then
-        echo "错误：证书文件不存在：$certificate_content" >&2
+    cert_content=$(cat "${cert_file}")
+    key_content=$(cat "${key_file}")
+    if [[ "${cert_content}" != *"-----BEGIN CERTIFICATE-----"* ]]; then
+        echo "错误：${cert_file} 不是 PEM 证书（缺少 BEGIN CERTIFICATE）。" >&2
+        return 1
+    fi
+    if [[ "${key_content}" != *"PRIVATE KEY-----"* ]]; then
+        echo "错误：${key_file} 不是 PEM 私钥（缺少 PRIVATE KEY）。" >&2
         return 1
     fi
 
-    if [ ! -f "$private_key" ]; then
-        echo "错误：私钥文件不存在：$private_key" >&2
-        return 1
-    fi
+    echo "上传证书：${cert_file} + ${key_file}${alias_name:+（别名 ${alias_name}）}"
 
-    echo "上传 SSL 证书："
-    echo "  证书文件：$certificate_content"
-    echo "  私钥文件：$private_key"
-    echo "  证书别名：$alias_name"
+    local -a api_args=(ssl UploadCertificate
+        --CertificatePublicKey "${cert_content}"
+        --CertificatePrivateKey "${key_content}"
+        --CertificateType SVR)
+    [ -n "${alias_name}" ] && api_args+=(--Alias "${alias_name}")
 
-    # 读取文件内容
-    local cert_content_b64
-    local key_content_b64
-    cert_content_b64=$(base64 -w 0 < "$certificate_content")
-    key_content_b64=$(base64 -w 0 < "$private_key")
-
-    local result
-    result=$(call_tencent_api ssl UploadCertificate --CertificatePublicKey "$cert_content_b64" --CertificatePrivateKey "$key_content_b64" --Alias "$alias_name")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "ssl" "upload" "$result"
-    else
-        echo "错误：上传证书失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    # CertificatePublicKey/CertificatePrivateKey 直接收 PEM 原文，传 base64 会报格式错误
+    call_api_logged "ssl" "upload" "错误：上传证书失败。" -- "${api_args[@]}"
 }
 
-# 删除 SSL 证书
 ssl_delete() {
-    local certificate_id=$1
+    local cert_id
+    cert_id=$(_ssl_resolve_cert_id "$1" "选择要删除的证书") || return 1
 
-    if [ -z "$certificate_id" ]; then
-        echo "错误：需要提供证书ID。" >&2
-        echo "用法：$0 ssl delete <证书ID>" >&2
-        return 1
-    fi
+    confirm_action "删除证书 ${cert_id}，已部署到 CDN/CLB 的资源将失去该证书" || return 1
 
-    echo "警告：您即将删除 SSL 证书：$certificate_id"
-    read -r -p "请输入 'YES' 以确认删除操作: " confirm
-
-    if [ "$confirm" != "YES" ]; then
-        echo "操作已取消。"
-        return 1
-    fi
-
-    echo "删除 SSL 证书：$certificate_id"
-
-    local result
-    result=$(call_tencent_api ssl DeleteCertificate --CertificateId "$certificate_id")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "ssl" "delete" "$result"
-    else
-        echo "错误：删除证书失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    echo "删除证书：${cert_id}"
+    call_api_del_logged "ssl" "${cert_id}" "SSL证书" "错误：删除证书 ${cert_id} 失败。" -- \
+        ssl DeleteCertificate --CertificateId "${cert_id}"
 }
 
-# 部署 SSL 证书到资源
 ssl_deploy() {
-    local certificate_id=$1
-    local resource_type=$2
-    local resource_id=$3
+    local cert_arg=$1 resource_type=$2 resource_id=$3
+    local cert_id instance_json
 
-    if [ -z "$certificate_id" ] || [ -z "$resource_type" ] || [ -z "$resource_id" ]; then
-        echo "错误：需要提供证书ID、资源类型和资源ID。" >&2
-        echo "用法：$0 ssl deploy <证书ID> <资源类型> <资源ID>" >&2
-        echo "支持的资源类型：clb(CLB负载均衡), cdn(CDN), waf(WAF等)" >&2
+    # 省略证书ID时参数会左移一位：deploy <类型> <资源ID>
+    if [ -n "${resource_type}" ] && [ -z "${resource_id}" ]; then
+        resource_id=${resource_type}
+        resource_type=${cert_arg}
+        cert_arg=""
+    fi
+
+    if [ -z "${resource_type}" ] || [ -z "${resource_id}" ]; then
+        echo "错误：需要提供资源类型和资源 ID。" >&2
+        echo "用法：$0 ssl deploy [证书ID] <资源类型> <资源ID>" >&2
         return 1
     fi
 
-    echo "部署 SSL 证书 $certificate_id 到 $resource_type 资源 $resource_id"
+    cert_id=$(_ssl_resolve_cert_id "${cert_arg}" "选择要部署的证书") || return 1
 
-    local result
-    # 注意：这里可能需要根据不同的资源类型使用不同的API
-    result=$(call_tencent_api ssl DeployCertificateInstance --CertificateId "$certificate_id" --ResourceType "$resource_type" --ResourceId "$resource_id")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "ssl" "deploy" "$result"
-    else
-        echo "错误：部署证书失败。" >&2
-        echo "$result" >&2
-        return 1
+    resource_type=$(echo "${resource_type}" | tr '[:upper:]' '[:lower:]')
+    # cdn 的 InstanceIdList 格式是「域名|HTTPS计费开关」，只给域名时默认补 |on
+    if [ "${resource_type}" = "cdn" ] && [[ "${resource_id}" != *"|"* ]]; then
+        resource_id="${resource_id}|on"
     fi
+
+    instance_json=$(jq -nc --arg i "${resource_id}" '[$i]')
+
+    confirm_action "把证书 ${cert_id} 部署到 ${resource_type} 资源 ${resource_id}" || return 1
+
+    echo "部署证书：${cert_id} -> ${resource_type} ${resource_id}"
+    call_api_logged "ssl" "deploy" "错误：部署证书到 ${resource_type} 失败。" -- \
+        ssl DeployCertificateInstance \
+        --CertificateId "${cert_id}" \
+        --InstanceIdList "${instance_json}" \
+        --ResourceType "${resource_type}"
 }
 
-# 下载 SSL 证书
-ssl_download() {
-    local certificate_id=$1
-    local download_dir=$2
+# 修改证书备注名（证书唯一可改字段）
+# 用法: set [<证书ID>] [<新别名>]
+ssl_set() {
+    local cert_id new_alias=${2:-}
 
-    if [ -z "$certificate_id" ] || [ -z "$download_dir" ]; then
-        echo "错误：需要提供证书ID和下载目录。" >&2
-        echo "用法：$0 ssl download <证书ID> <目录>" >&2
-        return 1
-    fi
-
-    # 检查目录是否存在，如果不存在则创建
-    if [ ! -d "$download_dir" ]; then
-        echo "目录 $download_dir 不存在，正在创建..."
-        mkdir -p "$download_dir"
-        if [ $? -ne 0 ]; then
-            echo "错误：无法创建目录 $download_dir" >&2
+    cert_id=$(_ssl_resolve_cert_id "$1" "选择要改名的证书") || return 1
+    if [ -z "${new_alias}" ]; then
+        read -r -p "请输入新的证书别名: " new_alias
+        if [ -z "${new_alias}" ]; then
+            echo "错误：别名不能为空。" >&2
             return 1
         fi
     fi
 
-    echo "下载 SSL 证书：$certificate_id 到目录：$download_dir"
-
-    local result
-    result=$(call_tencent_api ssl DownloadCertificate --CertificateId "$certificate_id" --Format "PEM")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        # 解析返回的下载链接并下载文件
-        local cert_filename="${download_dir}/certificate_${certificate_id}"
-        echo "$result" | jq '.' > "${cert_filename}.json"
-
-        # 尝试直接解析证书内容（如果API直接返回证书内容）
-        local cert_content
-        cert_content=$(echo "$result" | jq -r '.Response.Content.CertificatePublicKey // empty')
-        if [ -n "$cert_content" ]; then
-            echo "$cert_content" > "${cert_filename}.crt"
-        fi
-
-        local key_content
-        key_content=$(echo "$result" | jq -r '.Response.Content.CertificatePrivateKey // empty')
-        if [ -n "$key_content" ]; then
-            echo "$key_content" > "${cert_filename}.key"
-        fi
-
-        echo "证书已下载到: $cert_filename"
-        log_result "${profile:-}" "$region" "ssl" "download" "$result"
-    else
-        echo "错误：下载证书失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
-}
-
-# 更新证书别名
-ssl_update_alias() {
-    local certificate_id=$1
-    local new_alias=$2
-
-    if [ -z "$certificate_id" ] || [ -z "$new_alias" ]; then
-        echo "错误：需要提供证书ID和新别名。" >&2
-        echo "用法：$0 ssl update-alias <证书ID> <别名>" >&2
-        return 1
-    fi
-
-    echo "更新 SSL 证书别名：$certificate_id -> $new_alias"
-
-    local result
-    result=$(call_tencent_api ssl ModifyCertificateAlias --CertificateId "$certificate_id" --Alias "$new_alias")
-    local ret=$?
-
-    if [ $ret -eq 0 ]; then
-        echo "$result" | jq '.'
-        log_result "${profile:-}" "$region" "ssl" "update-alias" "$result"
-    else
-        echo "错误：更新证书别名失败。" >&2
-        echo "$result" >&2
-        return 1
-    fi
+    echo "修改证书别名：${cert_id} -> ${new_alias}"
+    call_api_logged "ssl" "set" "错误：修改证书别名失败。" -- \
+        ssl ModifyCertificateAlias --CertificateId "${cert_id}" --Alias "${new_alias}"
 }

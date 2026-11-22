@@ -115,12 +115,26 @@ main() {
     config) handle_config_commands "${args[@]}" ;;
     cvm) handle_cvm_commands "${args[@]}" ;;
     vpc) handle_vpc_commands "${args[@]}" ;;
-    cdb) handle_cdb_commands "${args[@]}" ;;
-    cos) handle_cos_commands "${args[@]}" ;;
+    eip) handle_eip_commands "${args[@]}" ;;
+    nat) handle_nat_commands "${args[@]}" ;;
     clb) handle_clb_commands "${args[@]}" ;;
-    cam) handle_cam_commands "${args[@]}" ;;
     cdn) handle_cdn_commands "${args[@]}" ;;
     ssl) handle_ssl_commands "${args[@]}" ;;
+    dnspod) handle_dnspod_commands "${args[@]}" ;;
+    cos) handle_cos_commands "${args[@]}" ;;
+    cdb) handle_cdb_commands "${args[@]}" ;;
+    cynosdb) handle_cynosdb_commands "${args[@]}" ;;
+    redis) handle_redis_commands "${args[@]}" ;;
+    mongodb) handle_mongodb_commands "${args[@]}" ;;
+    cfs) handle_cfs_commands "${args[@]}" ;;
+    tke) handle_tke_commands "${args[@]}" ;;
+    tcr) handle_tcr_commands "${args[@]}" ;;
+    cam) handle_cam_commands "${args[@]}" ;;
+    sms) handle_sms_commands "${args[@]}" ;;
+    dts) handle_dts_commands "${args[@]}" ;;
+    cls) handle_cls_commands "${args[@]}" ;;
+    es) handle_es_commands "${args[@]}" ;;
+    help | -h | --help) show_help ;;
     *) echo "错误：未知的服务：$service" >&2 && show_help && exit 1 ;;
     esac
 }
