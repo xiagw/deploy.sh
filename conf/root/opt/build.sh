@@ -446,9 +446,11 @@ _prune_broken_m2_jars() {
     count="$(printf '%s\n' "${listing}" | wc -l | tr -d ' ')"
     echo "WARN: ${count} 个 0 字节 jar（缓存写坏），删除后由 mvn 重新下载:"
     printf '%s\n' "${listing}" | sed 's/^/  /'
-    while IFS= read -r jar; do
+    ## 用管道而非 here-string：本脚本在 alpine/slim 镜像里可能由 sh(busybox/dash) 执行，
+    ## `<<<` 是 bash 专有语法，解析期即报 "syntax error: unexpected redirection"
+    printf '%s\n' "${listing}" | while IFS= read -r jar; do
         if [ -n "${jar}" ]; then rm -f "${jar}"; fi
-    done <<<"${listing}"
+    done
 }
 
 _build_maven() {
@@ -565,7 +567,7 @@ _build_jdk_runtime() {
     for file in /usr/lib/jvm/java-17-amazon-corretto/conf/security/java.security \
         /usr/lib/jvm/java-1.8.0-amazon-corretto/jre/lib/security/java.security \
         /usr/local/openjdk-8/jre/lib/security/java.security; do
-        [[ -f $file ]] || continue
+        [ -f "$file" ] || continue
         sed -i 's/SSLv3\,\ TLSv1\,\ TLSv1\.1\,//g' "$file"
     done
 
