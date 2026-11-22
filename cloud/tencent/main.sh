@@ -119,6 +119,7 @@ main() {
     nat) handle_nat_commands "${args[@]}" ;;
     clb) handle_clb_commands "${args[@]}" ;;
     cdn) handle_cdn_commands "${args[@]}" ;;
+    teo) handle_teo_commands "${args[@]}" ;;
     ssl) handle_ssl_commands "${args[@]}" ;;
     dnspod) handle_dnspod_commands "${args[@]}" ;;
     cos) handle_cos_commands "${args[@]}" ;;

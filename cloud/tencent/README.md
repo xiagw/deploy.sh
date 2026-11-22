@@ -38,6 +38,7 @@ bash main.sh <服务> help          # 每个服务的完整命令、参数、示
 | `nat` | NAT 网关、关联 EIP | tccli vpc |
 | `clb` | 负载均衡、监听器 | tccli clb |
 | `cdn` | 加速域名、刷新/预热、访问日志 | tccli cdn |
+| `teo` | EdgeOne 站点、加速域名、DNS 记录、缓存刷新/预热 | tccli teo |
 | `ssl` | 证书申请/上传/部署/删除 | tccli ssl |
 | `dnspod` | 域名与解析记录 | tccli dnspod |
 | `cos` | 存储桶与对象（上传/下载/同步/预签名） | coscli |
@@ -109,6 +110,7 @@ bash main.sh <服务> help          # 每个服务的完整命令、参数、示
 - `vpc` 安全组：`DeleteSecurityGroupPolicies` 按 `PolicyIndex` 删除，需先查规则索引。
 - `clb`：`Status` 是整数（0 创建中 / 1 运行中）；`DescribeListeners` 不分页；`CreateLoadBalancer` 无 EIP 参数，公网 VIP 自动分配。
 - `cdn`：写接口用单数 `--Domain` 而非 `--Domains` 数组；`Origin` 是对象（`jq -nc` 构造）；未开通 CDN 的账号报 `ResourceNotFound.CdnUserNotExists`。
+- `teo`（EdgeOne）：`CreateZone` 不传 `--plan-id` 会创建成 `init` 未激活站点（控制台不可见）；加速域名删除用 `--DomainNames` 数组、启停用 `ModifyAccelerationDomainStatuses`；`purge` 的类型是 `purge_url`/`purge_prefix`/`purge_host`/`purge_all`；`ModifyDnsRecords` 必须提交整条记录（脚本先查后改）。
 - `ssl`：`UploadCertificate` 收 PEM 原文（不要 base64）；`DeployCertificateInstance` 用 `--InstanceIdList`；免费证书 `PackageType 83`、单域名逐个申请。
 - `dnspod`：写接口 `Domain` 与 `DomainId` 都要传；`ModifyRecord` 需回填原 `RecordType`/`RecordLine`，故改记录先查。
 - `cos`：`tccli cos` 插件在 0 存储桶账号上崩溃（`list_buckets` 返回 `None`），且只输出文本，因此改走 `coscli`。

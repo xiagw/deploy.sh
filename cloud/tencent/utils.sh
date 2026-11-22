@@ -37,6 +37,7 @@ show_help() {
     echo "  nat      - NAT 网关"
     echo "  clb      - 负载均衡"
     echo "  cdn      - 内容分发网络"
+    echo "  teo      - EdgeOne 边缘安全加速（站点/加速域名/缓存）"
     echo "  ssl      - SSL 证书"
     echo "  dnspod   - DNS 解析（DNSPod）"
     echo "  cos      - 对象存储"
