@@ -78,6 +78,11 @@
 
 权限：运维部门/管理者
 
+### maxmind.env
+说明：bin/maxmind.sh 的 GeoIP2 更新配置（MAXMIND_UID、MAXMIND_LICENSE_KEY、MAXMIND_DB_DIR、MAXMIND_EDITIONS），模板见 bin/maxmind.env.example
+
+权限：运维部门/管理者
+
 ### microk8s 自定义配置
 说明：若使用 microk8s，需要修改一下配置文件，文件路径：/var/snap/microk8s/current/args/containerd-template.toml
 
