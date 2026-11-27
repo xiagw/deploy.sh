@@ -96,7 +96,7 @@ config_clean_legacy_cache() {
     # 清理历史版本遗留的 cache 文件（命名重构过、代码已不再读写），每个 run 幂等执行
     # 只按"废弃命名"精确匹配，不做白名单反选：无法识别的文件与子目录（如 bin/ 的 flyh6/）一律不动
     # 废弃命名:
-    #   *.current                         旧 live 指针 → 已被 image-refs.index 取代
+    #   *.current                         旧 live 指针 → 已被 image-refs.db 取代
     #   *-last-tag / *-last_image         早期记录方式
     #   *-md5                             更早的指纹命名（无 -base 前缀）
     #   *-base.md5 / *-base-custom.md5 / *-base.explained / *-yarn

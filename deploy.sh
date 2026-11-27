@@ -490,12 +490,13 @@ main() {
     ## （gitlab/gitea/zentao/backup）也落这里，而它们只建父目录或走 _msg log 的目录判断，
     ## 删掉这行会导致新环境下这些脚本落盘失败 / 静默降级为只打屏
     mkdir -p "${G_DATA}/logs"
-    ## 镜像引用索引（单文件，跨项目共用）: `<flag> <owner项目路径> <branch> <ref>`
-    ##   flag=0 = 本轮 push 登记（部署未成功）；flag=1 = 已部署成功（行序即推送序）
-    ##   清理按 (owner,branch) 保留顺序上最后 ENV_IMAGE_KEEP_MAX（默认 3）个已部署行，且只回收本项目行
-    G_IMAGE_INDEX="${G_DATA}/cache/image-refs.index"
-    ## 构建状态索引（单文件）: `<repo>-<branch> <field> <value>`，field ∈ base_md5 / base_custom_md5 / yarn_md5 / explained
-    G_BUILD_STATE="${G_DATA}/cache/build-state.index"
+    ## 运行时状态库（SQLite，单文件，跨项目共用）: data/db/deploy.db
+    ##   image_ref    —— 每个 push 过的镜像一行，id 自增即推送序；state ∈ building / deployed / failed
+    ##   image_event  —— 镜像生命周期与清理动作的审计流水
+    ##   build_state  —— 构建指纹与提示标记（base_md5 / base_custom_md5 / yarn_md5 / explained）
+    ##   deploy_event / stage_event —— 部署结果与阶段耗时
+    ## 放在 data/db 而不是 data/cache：cache 可以整体清空，这里删了会丢台账与审计
+    G_DB="${G_DATA}/db/deploy.db"
 
     ## ========================================================================
     ## 执行计划初始化
@@ -514,6 +515,7 @@ main() {
     ## 按顺序加载所有必需的功能模块，每个模块提供特定的功能
     ## 模块列表:
     ##   - common: 通用工具函数（日志、消息输出等）
+    ##   - db: 运行时状态库（SQLite：镜像台账、构建指纹、部署/阶段事件）
     ##   - config: 配置管理
     ##   - system: 系统检查和工具安装
     ##   - repo: 仓库操作（Git/SVN）
@@ -525,7 +527,7 @@ main() {
     ##   - kubernetes: Kubernetes相关操作
     ##   - notify: 通知功能
     ## ========================================================================
-    for module in common config system repo test analysis style build deployment kubernetes notify; do
+    for module in common db config system repo test analysis style build deployment kubernetes notify; do
         if [[ -f "$G_LIB/${module}.sh" ]]; then
             source "$G_LIB/${module}.sh"
         else

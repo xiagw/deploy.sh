@@ -6,29 +6,19 @@
 # License: GNU/GPL
 
 build_state_get() {
-    # 读 G_BUILD_STATE 里 <key> <field> 的 value（无记录则输出空）
-    # 行格式: <key> <field> <value>；key = <repo>-<branch>
+    # 读 state(key, field) 的 value（无记录输出空）；key = <repo>-<branch>
+    # field ∈ base_md5 / base_custom_md5 / yarn_md5 / explained
     local key="${1:?key required}" field="${2:?field required}"
-    [[ -f "${G_BUILD_STATE}" ]] || return 0
-    awk -v k="${key}" -v f="${field}" '$1==k && $2==f {print $3; exit}' "${G_BUILD_STATE}"
+    _db_query "SELECT value FROM build_state WHERE key='$(_db_escape "${key}")' AND field='$(_db_escape "${field}")';" | head -n 1
 }
 
 build_state_set() {
-    # 写 <key> <field> <value>（已存在则替换）、删掉重复行；整文件 tmp+mv 原子重写
-    # 状态损坏只会导致多一次 base 重建/提示重复输出，故不做 fail-fast，无法解析的行按空值跳过
-    local key="${1:?key required}" field="${2:?field required}" value="${3-}" tmp="${G_BUILD_STATE}.tmp.$$"
-    local line_key line_field line_value
-    mkdir -p "$(dirname "${G_BUILD_STATE}")"
-    : >"${tmp}"
-    if [[ -f "${G_BUILD_STATE}" ]]; then
-        while read -r line_key line_field line_value; do
-            [[ -n "${line_key}" ]] || continue
-            [[ "${line_key}" == "${key}" && "${line_field}" == "${field}" ]] && continue
-            printf '%s\n' "${line_key} ${line_field} ${line_value}" >>"${tmp}"
-        done <"${G_BUILD_STATE}"
-    fi
-    printf '%s %s %s\n' "${key}" "${field}" "${value}" >>"${tmp}"
-    mv -f "${tmp}" "${G_BUILD_STATE}"
+    # 写 state(key, field)=value（已存在则覆盖）。台账写入失败只 warn：指纹丢失最多多重建一次 base
+    local key="${1:?key required}" field="${2:?field required}" value="${3-}"
+    _db_run "INSERT INTO build_state(key,field,value,updated_at)
+        VALUES('$(_db_escape "${key}")','$(_db_escape "${field}")','$(_db_escape "${value}")',strftime('%s','now'))
+        ON CONFLICT(key,field) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at;" \
+        || _msg warn "Failed to persist build state ${key}/${field}"
 }
 
 ensure_buildx_builder() {
@@ -290,7 +280,7 @@ EOF
 }
 
 base_explain() {
-    # 自动生成两段式时的说明（每个项目/分支首次构建输出一次，状态记在 G_BUILD_STATE 的 explained 字段）
+    # 自动生成两段式时的说明（每个项目/分支首次构建输出一次，状态记在 build_state 表的 explained 字段）
     local lang="${1:-}" manifest_name state_key
     manifest_name="$(lang_dep_manifest "${lang}")"
     manifest_name="${manifest_name##*/}"
@@ -521,8 +511,9 @@ DOCKERIGNORE
     local build_log="${build_log_dir}/${G_REPO_NAME}-${G_REPO_BRANCH}-build.log.txt"
     mkdir -p "$(dirname "$build_log")"
 
-    ## push 前登记引用：中断或后续删除失败时仍可追溯（见 deployment.sh _clean_indexed_images）
-    _image_index_add "${target_image_tag}"
+    ## push 前登记引用（state=building）：push 成功但进程被杀时引用不丢，
+    ## 由 _image_db_reap_stale 超时回收；详见 deployment.sh _clean_indexed_images
+    _image_db_add "${target_image_tag}"
 
     set +e +o pipefail
     $G_DOCK buildx bake ${G_BUILDER:-} --file "${bake_file_path}" ${buildx_push_option} ${G_PROGRESS} --provenance=false 2>&1 | tee "$build_log" >/dev/null

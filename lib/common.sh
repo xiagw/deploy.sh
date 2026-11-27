@@ -134,6 +134,9 @@ dry_run_skip() {
 # 阶段横幅状态（_stage_start_ms 由 deploy.sh 在脚本开始时初始化；_stage_num 为 common 模块私有）
 _stage_start_ms=0
 _stage_num=0
+## 当前阶段名与阶段起始时间：stage_done 据此把本阶段耗时写入 stage_event
+_stage_label=""
+_stage_start_stage_ms=0
 
 _t() {
     # 双语结构化字符串：_t "中文" "English"
@@ -174,6 +177,8 @@ _msg() {
         cum_ms=$(( $(_now_ms) - _stage_start_ms ))
         shift
         msg="$*"
+        _stage_label="$msg"
+        _stage_start_stage_ms="$(_now_ms)"
         if [ "${silent_mode:-0}" -eq 0 ]; then
             local left="▶ STAGE ${_stage_num} · ${msg:0:40}"
             local pad=$((58 - $(_display_width "$left")))
@@ -222,7 +227,12 @@ stage_done() {
     # $1 结果码（0=成功）；$2 中文结论；$3 英文结论
     # 失败不打（由调用方或内部 error 行承担）；干跑不打——干跑只报计划，不宣称完成
     # 阶段内部的过程信息一律用 _msg task/note，禁止用 _msg ok，否则一个阶段出现多条绿线
-    local rc="${1}" zh="${2}" en="${3}"
+    # 无论成败都把本阶段耗时写入 stage_event（失败也需要有记录，才能回答"慢在哪一段"）
+    local rc="${1}" zh="${2}" en="${3}" dur_s=0
+    if declare -F _db_stage_event >/dev/null 2>&1; then
+        [[ "${_stage_start_stage_ms:-0}" -gt 0 ]] && dur_s=$(( ($(_now_ms) - _stage_start_stage_ms) / 1000 ))
+        _db_stage_event "${_stage_label:-unknown}" "${rc}" "${dur_s}"
+    fi
     [[ "${rc}" -eq 0 ]] || return 0
     [[ "${G_DRY_RUN:-false}" == true ]] && return 0
     _msg ok "$(_t "${zh}" "${en}")"

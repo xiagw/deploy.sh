@@ -12,7 +12,7 @@ deploy.sh 是一个 CI/CD 工具，既可手动运行，也可被 GitLab/Gitea/G
 核心设计：
 
 - **单入口编排**：`deploy.sh` 是唯一主脚本，负责初始化、参数解析、阶段调度。
-- **模块化功能库**：`lib/*.sh` 按关注点拆分为 11 个模块，由主脚本在运行时 `source`。
+- **模块化功能库**：`lib/*.sh` 按关注点拆分为 12 个模块，由主脚本在运行时 `source`。
 - **双配置源**：环境变量存于 `data/deploy.env`（`ENV_*` 前缀）；项目级配置存于 `data/conf/<namespace>/<project>.json`（JSON）。
 - **两种运行模式**：`auto`（无参数，全流程）与 `spec`（带参数，只跑指定任务）。
 - **同一仓库、多目标**：单次运行只执行一种部署方法；多目标走 GitLab 多 job。
@@ -188,9 +188,9 @@ flowchart TD
 | `ensure_buildx_builder_kubernetes` | 创建 kubernetes 驱动 builder |
 | `enable_buildx_mode` | 按 `ENV_BUILDX_MODE`（auto/kubernetes/remote）选 builder |
 | `generate_bake_file` | 生成 `docker-bake.hcl`（default + base 双 target；支持多架构 `ENV_BUILDX_PLATFORMS`、BuildKit 缓存 `ENV_BUILDX_CACHE`） |
-| `build_state_get` / `build_state_set` | 读写 `data/cache/build-state.index`（`<repo>-<branch> <field> <value>`，field ∈ base_md5/base_custom_md5/yarn_md5/explained）；set 为 tmp+mv 原子重写 |
-| `base_explain` | 两段式构建说明每项目/分支只输出一次（状态记在 `build-state.index` 的 `explained`） |
-| `build_image` | 核心：buildx bake、push/load、ttl.sh 临时镜像、镜像保留策略；base 是否重建按 `build-state.index` 里的依赖指纹判定 |
+| `build_state_get` / `build_state_set` | 读写状态库 `build_state` 表（key=`<repo>-<branch>`，field ∈ base_md5/base_custom_md5/yarn_md5/explained）；SQL upsert，不再是整文件重写 |
+| `base_explain` | 两段式构建说明每项目/分支只输出一次（状态记在 `build_state` 表的 `explained`） |
+| `build_image` | 核心：buildx bake、push/load、ttl.sh 临时镜像、镜像保留策略；base 是否重建按 `build_state` 表里的依赖指纹判定 |
 | `stage_build` | 阶段入口：打横幅、调 `_build_dispatch`，成功且非干跑时输出唯一绿色结论（`stage_done`） |
 | `_build_dispatch` | 构建方式分派（仅由 `stage_build` 调用）：配置覆盖 → Dockerfile 优先 → 失败回退系统构建 |
 | `build_<lang>` | java/node/python/android/ios/ruby/go/c/django/php/shell 系统构建（java/node 工具镜像可用 `ENV_BASE_BUILD_IMAGE` 覆盖）；node 的 yarn/npm 安装指纹记 `yarn_md5` |
@@ -206,7 +206,6 @@ flowchart TD
 | `execute_custom_deploy_hook` | 执行项目自定义部署钩子 |
 | `_project_hosts` / `_rsync_exclude_file` / `_project_rsync_src` | 从项目配置取主机/排除规则/上传源目录 |
 | `_project_oss_dest` | 从项目配置取 OSS 目标路径 |
-| `record_deployed_image` | 记录当前镜像，成功后用 skopeo 删旧镜像 |
 | `cleanup_evicted_pods` | 后台清理 Evicted pod |
 | `deploy_to_kubernetes` | helm upgrade/install + rollout 探活 + 回滚 |
 | `deploy_aliyun_functions` | 阿里云函数计算创建/更新 + HTTP trigger |
@@ -218,11 +217,10 @@ flowchart TD
 | `detect_deployment_method` | 自动探测部署方式（见 4.4） |
 | `stage_deploy` | 部署入口分发，返回 `G_DEPLOY_RESULT` |
 | `copy_docker_image` | skopeo 多架构镜像跨 registry 复制 |
-| `record_deployed_image` | 部署成功后把本轮镜像在索引里标记为已部署（flag 0→1）；失败不动，交下次清理回收 |
-| `_image_index_add` | push 前登记写前日志行 `0 <owner> <branch> <ref>`（去重）；中断/删除失败时引用不丢 |
-| `_image_index_mark_deployed` | 把本轮镜像的标记位改为已部署（行序即推送序，清理据此保留最近 N 个已部署版本） |
-| `_image_ref_exists` | 用 `skopeo list-tags` 判断引用是否仍在 registry（区分"删除失败"与"本就不存在"） |
-| `_clean_indexed_images` | 部署后清非存活 `push` 行（存活 = `live` 行或本次引用）：删成功/已不存在→移出，删失败且仍在→保留重试；遇损坏行报错放弃（宁留残留不误删） |
+| `_image_db_add` | push 前登记 `building` 行（SQLite upsert）；中断/删除失败时引用不丢 |
+| `_image_db_mark` / `_image_db_update` | 终态登记 deployed/failed；后者只更新已存在的行（不给无镜像的部署方式造行） |
+| `_image_ref_exists` | 用 `docker manifest inspect`（skopeo 兜底）判断引用是否仍在 registry（区分"删除失败"与"本就不存在"） |
+| `_clean_indexed_images` | 按 SQL 选候选（非 building 且不在最近 N 个 deployed），删除前过 `_image_ref_in_use`；删成功/已不存在→删行，删失败且仍在→保留重试 |
 | `clean_old_tags` | 入口：`<reg>/<ns>/<repo>` 直清，`<reg>/<ns>/`（或 `/*`）进 fzf 多选散列仓库池 |
 | `_clean_tags_resolve` | 补齐省略的 registry（相对写法走 `ENV_DOCKER_REGISTRY`，该值已含命名空间；首段含 `.`/`:` 视为绝对引用） |
 | `_clean_tags_one` | 单仓库清理：`skopeo list-tags` → tag 尾部数字段当时间戳 → 超期删除；仓库不存在只 warn 并 return 1 |
@@ -530,8 +528,8 @@ auto 优先级链：
 - `G_IMAGE_TAG="t$(date +%s%3N)"`（毫秒时间戳）。
 - `G_IMAGE_NAME`：`ENV_DOCKER_IMAGE_RANDOM=true` 时取 2 个随机字符（a-o），否则仓库名去 `-_` 截 10 字符。
 - 随机仓库名的动因：ACR 个人版配额为 3 命名空间 / 300 仓库，且无 OpenAPI、无「版本自动清理」（官方仅企业版支持），发布频繁会让单仓库 tag 无限堆积；故按 a-o 两字符散列到 225 个仓库摊薄 tag。代价：仓库名不可推导、清理需遍历 225 个名字（占用 300 配额中的 225）。
-- 遗留镜像治理（单文件索引 `data/cache/image-refs.index`，行格式 `<flag> <owner> <branch> <ref>`）：`0` 由 `build_image` 在 push **前**登记（写前日志：push 成功但进程被杀时引用不丢；push 失败留下的"幽灵"条目由下次清理自愈——`skopeo delete` 失败且 `_image_ref_exists` 判定不存在 → 直接丢行；重复登记按 `(owner,branch,ref)` 去重，只比 ref 会把别的项目的同名引用误当自己的）；部署成功由 `record_deployed_image` 把该行标记为 `1`（行序即推送序，不参与排序），与时间无关。所有写索引的入口先取 `_image_index_lock`（`flock` fd 9，60s 超时降级无锁）：清理与标记都是「读全文件 → 写 tmp → `mv`」，同机 `concurrent` 个 job 并发时会互相覆盖（丢行或复活已删行），无锁时"行序即推送序"不成立。清理规则：按 `(owner,branch)` 取两个窗口的并集——① 顺序上最后 `ENV_IMAGE_KEEP_MAX`（默认 3）个**已部署**版本，即长期不发布的项目也永远留着当前版与前两版，`kubectl rollout undo` / 手工拉回上一版都拉得到；② 顺序上最后 `ENV_IMAGE_KEEP_RECENT`（默认同 ①）行，不论 flag——并发发布时另一条 run 刚 push、还没 `mark_deployed` 的镜像 flag 仍是 0，只按 ① 会被当成失败版误删，对方随后部署就拉不到镜像（2026-11-24 owen/dynamic-template：两个 job 相隔 3s，A 的清理删掉 B 正要部署的镜像，B 的 `mark_deployed` 又补写行，最终"行在、镜像没了"）。`flag=0`（部署失败/纯构建）不占 ①，故连续失败不会挤掉可回滚的好版本；旧失败版在滑出 ② 后回收。索引在同一 runner 上被所有项目共用（`G_DATA` 是工具自身目录），因此**只回收本项目 owner 的行**，他项目行原样保留由其自己的 run 回收（否则并发项目的收尾会误删他项目刚推的镜像）；本轮 `current_ref` 永不删（pod 可能正在拉，见 2026-10-02 fly-nginx 事件）；删除前再做一次**集群在用判定** `_image_ref_in_use`（`deploy` 模板 + 现存 pod 的容器镜像，能在用一律保留，`kubectl` 不可用/查询失败时退回索引规则）——索引的 `flag` 只代表"部署判定结果"，判定失败（rollout 超时等）而 pod 实际在跑时删掉镜像，等于让它在下次重启时再也拉不到（2026-11 动态模板项目 ImagePullBackOff）。随机池是所有项目共用的，因此只能按"本项目推过的引用"删，不能按仓库或年龄扫；索引损坏或仍是旧格式时放弃清理而非误删；`owner=migrated` 的旧格式迁移遗留行（任何项目都不认领、引用永不回收）在清理时直接丢行，不动 registry。`stage_deploy` 收尾与 `stage_build` 收尾各调一次 `_clean_indexed_images`（纯构建的 spec 流水线不走部署阶段，索引否则只增不减；对同一轮重复调用幂等）。清理输出默认全静默（自动收尾，普通用户无需关注），`-d` 时打印逐条明细与 `deleted=/kept=/foreign=/migrated=/keep_max=` 汇总；删除失败仍打 `warn`（会自动重试，且常指向删除权限问题）。**静默不等于没有记录**：每个动作（`deleted` / `delete-failed` / `in-use` / `gone` / `migrated`）都会追加一行审计到 `data/cache/image-cleanup.log`（`<时间> <action> <owner> <branch> <ref>`，超 2000 行裁到最近 1000 行）——2026-11 动态模板项目排障时就是因为成功删除无任何记录，"删了什么"无法回溯。引用存在性判断改用 `docker manifest inspect`（与 kubelet 同一客户端与凭据），`skopeo` 仅作兜底。
-- `data/cache/` 终态只有少量文件：`image-refs.index`（镜像引用）、`build-state.index`（构建指纹与提示标记，按 `<repo>-<branch>` 存值）、`.docker.login.<type>.lock`（登录锁）、`base-bake.hcl`（临时 bake 文件）；早期"一仓库一分支多小文件"的命名（`*-base.md5`、`*-base-custom.md5`、`*-base.explained`、`*-yarn`、`*-last-tag`、`*_last_image`、`*.current`）由 `config_clean_legacy_cache` 每次运行自动清掉。
+- 遗留镜像治理（SQLite 库 `data/db/deploy.db`，跨项目共用）：`image_ref` 每个 push 过的镜像一行，`id` 自增即推送序，`state ∈ building / deployed / failed`；`image_event` 记录每次清理与状态变更（审计流水，替代原文本日志）。生命周期：`build_image` 在 push **前**登记 `building`（push 成功但进程被杀时引用不丢）；部署成功/失败统一由 `stage_deploy` 落账 → `deployed` / `failed`（只有 k8s 与函数计算这类真正部署 registry 镜像的方式才登记）；进程被强杀留在 `building` 的行由 `_image_db_reap_stale` 在 `ENV_IMAGE_BUILDING_TTL`（默认 7200s）后转 `failed`。清理 `_clean_indexed_images` 按 `(owner,branch)` 保留最近 `ENV_IMAGE_KEEP_MAX`（默认 3）个 `deployed` 版本，即长期不发布的项目也永远留着当前版与前两版，`kubectl rollout undo` / 手工拉回上一版都拉得到；**`building` 永不作为候选**——并发发布时另一条 run 刚 push、还没定终态的镜像因此不会被误删（2026-11-24 动态模板项目事故：文本索引按"最近 N 行"猜，A 的清理删掉了 B 正要部署的镜像，B 的 `mark_deployed` 又补写行，最终"行在、镜像没了"）。删除前另有两条保命规则：本轮 `current_ref` 不删（pod 可能正在拉，见 2026-10-02 fly-nginx 事件）；集群仍在引用的不删（`_image_ref_in_use` 查 Deployment 模板 + 现存 Pod，`kubectl` 不可用时回退索引规则）。删除成功或引用本就不存在 → 删行；删除失败且引用仍在 → 保留重试。并发写由 SQLite 事务与 `.timeout 5000` 串行化，不再需要文件锁；清理输出默认静默，明细查 `image_event`。旧的文本索引与 `build-state.index` 在首次运行时由 `_db_migrate_image_index` / `_db_migrate_build_state` 一次性导入（`migrated` 残渣行跳过），旧文件改名 `.bak` 后不再读取。
+- `data/db/deploy.db` 是运行时状态库（镜像台账 `image_ref`/`image_event`、构建指纹 `build_state`、部署流水 `deploy_event`、阶段耗时 `stage_event`，WAL 附带 `-wal`/`-shm`）；放在 `db/` 而不是 `cache/`，因为 `cache/` 可以整体清空，这里删了会丢台账与审计。`data/cache/` 终态只剩可丢弃的：`.docker.login.<type>.lock`（登录锁）、`base-bake.hcl`（临时 bake 文件）、`flyh6/`（CDN prune 状态）；早期"一仓库一分支多小文件"的命名（`*-base.md5`、`*-base-custom.md5`、`*-base.explained`、`*-yarn`、`*-last-tag`、`*_last_image`、`*.current`）由 `config_clean_legacy_cache` 每次运行自动清掉。
 - 目标镜像：`${ENV_DOCKER_REGISTRY%/}/${G_IMAGE_NAME}:${G_IMAGE_TAG}`——build、deploy、record、buildpack、base image 多处复用的全工具核心命名。
 
 ### 4.7 dry-run 模式（`--dry`）
