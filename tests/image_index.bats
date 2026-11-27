@@ -16,6 +16,7 @@ setup() {
     _msg() { printf '%s\n' "$*" >&2; }
 
     G_IMAGE_INDEX="${BATS_TEST_TMPDIR}/image-refs.index"
+    G_DATA="${BATS_TEST_TMPDIR}/data"
     G_REPO_GROUP_PATH="my/proj"
     G_REPO_BRANCH="main"
     ENV_DOCKER_REGISTRY="registry.example.com/my"
@@ -38,6 +39,20 @@ setup() {
         return 0
     }
     _image_ref_exists() { [[ "${REF_STILL_EXISTS}" == true ]]; }
+    ## kubectl stub：默认输出空列表 → _image_ref_in_use 判为"无法判断"(2)，回退索引规则＝原有用例语义
+    ## 需要"集群在用"时设 KUBE_IMAGES 为镜像列表
+    KUBECTL_OPT=kubectl
+    G_NAMESPACE=main
+    KUBE_IMAGES=""
+    kubectl() {
+        case "$*" in
+        *"get deploy,pods"*)
+            [[ -n "${KUBE_IMAGES}" ]] && printf '%s\n' "${KUBE_IMAGES}"
+            return 0
+            ;;
+        esac
+        return 0
+    }
 }
 
 @test "index add writes an unpublished line and skips duplicates" {
@@ -167,4 +182,76 @@ EOF
     [ "$status" -eq 1 ]
     [ "$(cat "${G_IMAGE_INDEX}")" = "$before" ]
     [ -z "$(ls "${BATS_TEST_TMPDIR}"/image-refs.index.tmp.* 2>/dev/null)" ]
+}
+
+@test "cleanup keeps an image the cluster still references" {
+    ENV_IMAGE_KEEP_MAX=1
+    KUBE_IMAGES="registry.example.com/my/mm:t1"
+    printf '1 my/proj main registry.example.com/my/mm:t1\n1 my/proj main registry.example.com/my/mm:t2\n' >"${G_IMAGE_INDEX}"
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    [ ! -s "${SKOPEO_LOG}" ]
+    [ "$(wc -l <"${G_IMAGE_INDEX}")" -eq 2 ]
+    [[ "$output" == *"still referenced by cluster"* ]]
+}
+
+@test "cleanup falls back to the index rule when cluster state is unknown" {
+    ENV_IMAGE_KEEP_MAX=1
+    printf '1 my/proj main registry.example.com/my/mm:t1\n1 my/proj main registry.example.com/my/mm:t2\n' >"${G_IMAGE_INDEX}"
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    [ "$(wc -l <"${SKOPEO_LOG}")" -eq 1 ]
+    [ "$(cat "${G_IMAGE_INDEX}")" = "1 my/proj main registry.example.com/my/mm:t2" ]
+}
+
+@test "cleanup drops legacy migrated rows instead of keeping them forever" {
+    cat >"${G_IMAGE_INDEX}" <<EOF
+1 migrated dynamic-template-main registry.example.com/my/ei:t1791474107870
+1 my/proj main registry.example.com/my/mm:t1
+1 my/proj main registry.example.com/my/mm:t2
+EOF
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    [ ! -s "${SKOPEO_LOG}" ]
+    [ "$(wc -l <"${G_IMAGE_INDEX}")" -eq 2 ]
+    ! grep -q migrated "${G_IMAGE_INDEX}"
+}
+
+@test "cleanup writes an audit log line for each deletion" {
+    ENV_IMAGE_KEEP_MAX=1
+    printf '1 my/proj main registry.example.com/my/mm:t1\n1 my/proj main registry.example.com/my/mm:t2\n' >"${G_IMAGE_INDEX}"
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    log="${G_DATA}/cache/image-cleanup.log"
+    [ -f "${log}" ]
+    grep -q "deleted my/proj main registry.example.com/my/mm:t1" "${log}"
+}
+
+@test "add dedupes on owner+branch+ref, not on ref alone" {
+    printf '1 other/proj main registry.example.com/my/mm:t1\n' >"${G_IMAGE_INDEX}"
+    _image_index_add "registry.example.com/my/mm:t1"
+    grep -qx "0 my/proj main registry.example.com/my/mm:t1" "${G_IMAGE_INDEX}"
+}
+
+@test "_image_ref_in_use finds a referenced image in deployments and pods" {
+    KUBE_IMAGES="reg.example.com/a/b:t1
+reg.example.com/a/b:t2"
+    run _image_ref_in_use "reg.example.com/a/b:t2"
+    [ "$status" -eq 0 ]
+}
+
+@test "_image_ref_in_use reports not-in-use when the ref is absent" {
+    KUBE_IMAGES="reg.example.com/a/b:t2"
+    run _image_ref_in_use "reg.example.com/a/b:t1"
+    [ "$status" -eq 1 ]
+}
+
+@test "_image_ref_in_use reports unknown when kubectl fails or returns nothing" {
+    kubectl() { return 1; }
+    run _image_ref_in_use "reg.example.com/a/b:t1"
+    [ "$status" -eq 2 ]
+
+    kubectl() { return 0; }
+    run _image_ref_in_use "reg.example.com/a/b:t1"
+    [ "$status" -eq 2 ]
 }

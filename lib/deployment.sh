@@ -1065,6 +1065,18 @@ copy_docker_image() {
 # copy_docker_image "nginx" "registry.example.com/ns"              # -> registry.example.com/ns/nginx:latest
 # copy_docker_image "ubuntu:22.04" "registry.example.com/ns"       # -> registry.example.com/ns/ubuntu:22.04
 
+_image_index_lock() {
+    # 索引文件的排他锁（fd 9）：清理与标记都是「读全文件 → 写 tmp → mv」，
+    # 同一 runner 上 concurrent 个 job 并发时会把对方刚追加的行覆盖掉（丢行）
+    # 或把对方已删的行写回去（幽灵行）。所有写索引的入口都先取这把锁。
+    # 无 flock（macOS 默认没有）或加锁超时（60s，避免流水线卡死）时降级为无锁执行
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$(dirname "${G_IMAGE_INDEX}")"
+    exec 9>"${G_IMAGE_INDEX}.lock" || return 0
+    flock -w 60 9 || _msg warn "index lock timeout, proceed without lock: ${G_IMAGE_INDEX}.lock"
+    return 0
+}
+
 _image_index_add() {
     # 登记本轮 push 的镜像（行格式: <flag> <owner> <branch> <ref>，flag: 0=未部署 / 1=已部署），已登记过则跳过
     # 先写后 push（写前日志）：push 成功但进程被杀时引用不丢；push 失败的"幽灵"条目由下次清理自愈
@@ -1074,8 +1086,9 @@ _image_index_add() {
     local ref="${1:?image ref required}"
     local owner="${G_REPO_GROUP_PATH:-unknown}" branch="${G_REPO_BRANCH:-unknown}"
     mkdir -p "$(dirname "${G_IMAGE_INDEX}")"
-    ## 同一 ref 已有行（无论 flag）即无需重复登记
-    if [[ -f "${G_IMAGE_INDEX}" ]] && grep -Fq -- " ${ref}" "${G_IMAGE_INDEX}"; then
+    _image_index_lock
+    ## 同一 (owner,branch,ref) 已有行即无需重复登记；只判 ref 会把别的项目/旧迁移行误当自己的
+    if [[ -f "${G_IMAGE_INDEX}" ]] && grep -Fq -- " ${owner} ${branch} ${ref}" "${G_IMAGE_INDEX}"; then
         return 0
     fi
     printf '0 %s %s %s\n' "${owner}" "${branch}" "${ref}" >>"${G_IMAGE_INDEX}"
@@ -1089,6 +1102,7 @@ _image_index_mark_deployed() {
     local tmp="${G_IMAGE_INDEX}.tmp.$$" line_flag line_owner line_branch line_ref
     local found=false
     mkdir -p "$(dirname "${G_IMAGE_INDEX}")"
+    _image_index_lock
     : >"${tmp}"
     if [[ -f "${G_IMAGE_INDEX}" ]]; then
         while read -r line_flag line_owner line_branch line_ref; do
@@ -1112,19 +1126,61 @@ _image_index_mark_deployed() {
 
 _image_ref_exists() {
     # 判断引用是否仍在 registry（ref 形如 <reg>[/<ns>...]/<repo>:<tag>；repo 可含多级路径，按最后一个 ':' 切 tag）
+    # 用 docker manifest inspect（与 kubelet 拉取同一客户端、同一份 ~/.docker 凭据），
+    # 不可用时退回 skopeo inspect；两者都失败按"不存在"返回 1 —— 调用方只会丢行，不会删镜像
     [[ "${1:-}" == *:* ]] || return 1
-    local ref="${1}" repo="${1%:*}" tag="${1##*:}"
-    skopeo list-tags "docker://${repo}" 2>/dev/null | grep -Fq "\"${tag}\""
+    local ref="${1}"
+    if command -v docker >/dev/null 2>&1 && docker manifest inspect "${ref}" >/dev/null 2>&1; then
+        return 0
+    fi
+    skopeo inspect "docker://${ref}" >/dev/null 2>&1
+}
+
+_image_cleanup_log() {
+    # 清理审计：控制台默认全静默，必须留下可追溯记录（什么时候、哪个项目、对哪个引用做了什么）
+    # 文件: ${G_DATA}/cache/image-cleanup.log，行格式: <时间> <action> <owner> <branch> <ref>
+    # action: deleted / delete-failed / in-use / gone / migrated
+    # 超过 2000 行裁到最近 1000 行（清理是低频收尾动作，这个量足够回溯）
+    local action="${1:?action required}" ref="${2:-}"
+    local log="${G_DATA}/cache/image-cleanup.log"
+    mkdir -p "$(dirname "${log}")"
+    printf '%s %s %s %s %s\n' "$(date '+%F %T')" "${action}" \
+        "${G_REPO_GROUP_PATH:-unknown}" "${G_REPO_BRANCH:-unknown}" "${ref}" >>"${log}"
+    if [[ "$(wc -l <"${log}")" -gt 2000 ]]; then
+        tail -n 1000 "${log}" >"${log}.tmp" && mv -f "${log}.tmp" "${log}"
+    fi
+}
+
+_image_ref_in_use() {
+    # 删除前的最终裁决：该 ref 是否仍被集群引用（Deployment 模板 + 现存 Pod 的容器镜像）
+    # 返回 0=在用（必须保留）/ 1=不在用 / 2=无法判断（无 kubectl、无权、查询失败 → 调用方回退索引判定）
+    # 连 Deployment 一起查：滚动更新中旧 RS 的 pod 可能已删、但 Deployment spec 仍指向该镜像时同样不能删
+    # 场景来源：部署判定失败（rollout 超时）→ 索引 flag 仍为 0 → 下一轮清理会删掉正在跑的镜像，
+    #   pod 任何一次重启就再也拉不到（2026-11 动态模板项目 ImagePullBackOff）
+    local ref="${1:?image ref required}"
+    local ns="${G_NAMESPACE:-default}" kc="${KUBECTL_OPT:-kubectl}" kc_bin out=""
+    kc_bin="${kc%% *}"
+    command -v "${kc_bin}" >/dev/null 2>&1 || return 2
+    ## kc 可能带 --kubeconfig 等参数，故意不加引号让其分词
+    # shellcheck disable=SC2086
+    out="$(${kc} -n "${ns}" get deploy,pods -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' 2>/dev/null)" || return 2
+    [[ -n "${out}" ]] || return 2
+    grep -Fxq -- "${ref}" <<<"${out}" && return 0
+    return 1
 }
 
 _clean_indexed_images() {
     # 回收索引里过期的镜像引用：按 (owner,branch) 只保留"顺序上最后 N 个已部署(1)的行"（N = ENV_IMAGE_KEEP_MAX，默认 3）
     # 行序即推送序；与时间无关——长期不发布的项目，其当前版 + 前两版永远在，回滚/重拉都有镜像可拉
     # flag=0（未部署成功）不参与保留 → 连续失败不会挤掉可回滚的好版本
-    # 保命规则：本轮 current_ref 不删（pod 可能正在拉，见 2026-10-02 fly-nginx 事件）
+    # 保命规则一：本轮 current_ref 不删（pod 可能正在拉，见 2026-10-02 fly-nginx 事件）
+    # 保命规则二：集群仍在引用的 ref 不删（Deployment 模板 + 现存 Pod），见 _image_ref_in_use
+    #   ——索引的 flag 只代表"部署判定"，判定失败但 pod 实际在跑时删掉镜像＝重启即挂
     # 只删本项目 owner 的行；他项目行原样保留，由对方自己的 run 回收（索引跨项目共用）
+    # 旧格式迁移遗留的 owner=migrated 行直接丢弃（任何项目都不认领，留着只会让索引与引用永久泄漏）
     # 删除成功或引用本就不存在 → 移出索引（后者兜住 push 失败的幽灵条目）；删除失败且引用仍在 → 保留重试
     # 索引出现无法解析/旧格式的行 → 报错并放弃清理（宁可留残留，也不误删存活镜像）
+    # 写索引前先取 _image_index_lock：并发 job 的「读-写-mv」会互相覆盖
     [[ -f "${G_IMAGE_INDEX}" ]] || return 0
     if ! command -v skopeo >/dev/null 2>&1; then
         _msg note "skopeo not found; skip indexed image cleanup"
@@ -1141,11 +1197,20 @@ _clean_indexed_images() {
     local current_ref="${ENV_DOCKER_REGISTRY%/}/${G_IMAGE_NAME:-}:${G_IMAGE_TAG:-}"
     local line_flag line_owner line_branch line_ref
     local -a flags=() owners=() branches=() refs=()
+    local migrated=0
+    _image_index_lock
     while read -r line_flag line_owner line_branch line_ref; do
         [[ -n "${line_flag}" ]] || continue
         if [[ ! "${line_flag}" =~ ^[0-9]+$ || -z "${line_owner}" || -z "${line_branch}" || -z "${line_ref}" ]]; then
             _msg error "Corrupted index line, abort cleanup (delete ${G_IMAGE_INDEX} to reset): ${line_flag} ${line_owner} ${line_branch} ${line_ref}"
             return 1
+        fi
+        ## 旧格式一次转换的遗留行（owner 被写成字面量 migrated，branch 被拼成 <项目>-<分支>）：
+        ## 任何项目都不认领 → 永远走 foreign 分支、引用永不回收。只丢行，不动 registry
+        if [[ "${line_owner}" == "migrated" ]]; then
+            migrated=$((migrated + 1))
+            _image_cleanup_log "migrated" "${line_ref}"
+            continue
         fi
         flags+=("${line_flag}")
         owners+=("${line_owner}")
@@ -1193,16 +1258,31 @@ _clean_indexed_images() {
             kept=$((kept + 1))
             continue
         fi
+        ## 集群仍在引用（Deployment 模板 / 现存 Pod 的 image）→ 无条件保留：
+        ## 索引 flag 只反映"部署判定结果"，判定失败（rollout 超时等）但 pod 实际在跑时，
+        ## 删掉镜像会让它在任何一次重启后再也拉不到
+        local in_use_rc=0
+        _image_ref_in_use "${ref}" || in_use_rc=$?
+        if [[ "${in_use_rc}" -eq 0 ]]; then
+            _msg warn "Image still referenced by cluster, keep: ${ref}"
+            _image_cleanup_log "in-use" "${ref}"
+            keep+=("${flags[i]} ${owners[i]} ${branches[i]} ${ref}")
+            kept=$((kept + 1))
+            continue
+        fi
         if skopeo delete "docker://${ref}" >/dev/null 2>&1; then
             ## 逐条明细默认不打（对部署者无行动价值，数量由下方汇总行体现），-d 调试时才显示
             [[ "${G_DEBUG_ON:-false}" == true ]] && _msg note "Deleted stale image: ${ref}"
+            _image_cleanup_log "deleted" "${ref}"
             deleted=$((deleted + 1))
         elif _image_ref_exists "${ref}"; then
             _msg warn "Failed to delete stale image, keep for retry: ${ref}"
+            _image_cleanup_log "delete-failed" "${ref}"
             keep+=("${flags[i]} ${owners[i]} ${branches[i]} ${ref}")
             kept=$((kept + 1))
         else
             [[ "${G_DEBUG_ON:-false}" == true ]] && _msg note "Stale image already gone: ${ref}"
+            _image_cleanup_log "gone" "${ref}"
         fi
     done
 
@@ -1213,7 +1293,7 @@ _clean_indexed_images() {
     ## 默认全静默：索引维护是自动收尾动作，普通用户无需关注；-d 调试时才输出逐条明细与汇总
     ## 删除失败仍走上方 warn（会自动重试，且往往指向权限问题，需要可见）
     if [[ "${G_DEBUG_ON:-false}" == true ]]; then
-        _msg note "Indexed image cleanup: deleted=${deleted}, kept=${kept}, foreign=${foreign}, keep_max=${keep_max}"
+        _msg note "Indexed image cleanup: deleted=${deleted}, kept=${kept}, foreign=${foreign}, migrated=${migrated}, keep_max=${keep_max}"
     fi
 }
 

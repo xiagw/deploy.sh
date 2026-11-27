@@ -568,6 +568,9 @@ stage_build() {
     local rc=0
     _build_dispatch || rc=$?
     stage_done "${rc}" '构建完成' 'build completed'
+    ## 构建后也回收一次旧镜像：只构建不部署（spec 模式 -b）时不会走部署阶段，
+    ## 索引只增不减；清理自身会跳过本轮 ref，并对集群在用的镜像保留，重复调用幂等
+    declare -F _clean_indexed_images >/dev/null && { _clean_indexed_images || true; }
     return "${rc}"
 }
 
