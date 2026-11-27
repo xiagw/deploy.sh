@@ -164,7 +164,7 @@ seed() {
     [ "$status" -eq 0 ]
     [ ! -s "${SKOPEO_LOG}" ]
     [ "$(db "SELECT count(*) FROM image_ref")" -eq 2 ]
-    [[ "$output" == *"still referenced by cluster"* ]]
+    [[ "$output" == *"在用保留 1"* ]]
 }
 
 @test "cleanup keeps the row when deletion fails and the image still exists" {
@@ -235,4 +235,21 @@ EOF
     [ "$(db "SELECT state FROM image_ref WHERE ref='registry.example.com/my/mm:a2'")" = "failed" ]
     [ -f "${legacy}.bak" ]
     [ ! -f "${legacy}" ]
+}
+
+@test "cleanup prints one summary line when it deletes something" {
+    ENV_IMAGE_KEEP_MAX=1
+    seed deployed registry.example.com/my/mm:t1
+    seed deployed registry.example.com/my/mm:t2
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"删除 1"* ]]
+    [[ "$output" == *"keep=1"* ]]
+}
+
+@test "cleanup stays silent when there is nothing to do" {
+    seed deployed registry.example.com/my/mm:t1
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
 }

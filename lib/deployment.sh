@@ -1201,7 +1201,7 @@ _clean_indexed_images() {
     local keep_max="${ENV_IMAGE_KEEP_MAX:-3}"
     [[ "${keep_max}" =~ ^[0-9]+$ && "${keep_max}" -ge 1 ]] || keep_max=3
     local current_ref="${ENV_DOCKER_REGISTRY%/}/${G_IMAGE_NAME:-}:${G_IMAGE_TAG:-}"
-    local ref deleted=0 kept=0 in_use=0
+    local ref deleted=0 kept=0 in_use=0 gone=0
     while read -r ref; do
         [[ -n "${ref}" ]] || continue
         ## 本轮刚 push 的镜像：pod 可能正在拉（部署失败时更常见）→ 本轮不动，下轮再回收
@@ -1209,7 +1209,8 @@ _clean_indexed_images() {
         local in_use_rc=0
         _image_ref_in_use "${ref}" || in_use_rc=$?
         if [[ "${in_use_rc}" -eq 0 ]]; then
-            _msg warn "Image still referenced by cluster, keep: ${ref}"
+            ## 逐条降为 -d：结论进末尾摘要，避免一次命中多个在用镜像刷屏
+            [[ "${G_DEBUG_ON:-false}" == true ]] && _msg note "Image still referenced by cluster, keep: ${ref}"
             _image_db_event in-use "${ref}"
             in_use=$((in_use + 1))
             continue
@@ -1225,11 +1226,13 @@ _clean_indexed_images() {
         else
             _db_run "DELETE FROM image_ref WHERE ref='$(_db_escape "${ref}")';"
             _image_db_event gone "${ref}"
+            gone=$((gone + 1))
         fi
     done < <(_image_db_candidates "${owner}" "${branch}" "${keep_max}")
-    ## 默认静默：索引维护是自动收尾动作；-d 时给出汇总，明细查 image_event 表
-    if [[ "${G_DEBUG_ON:-false}" == true ]]; then
-        _msg note "Image index cleanup: deleted=${deleted}, kept=${kept}, in-use=${in_use}, keep_max=${keep_max}"
+    ## 有一行摘要：没有动作时完全不输出（正常发布日志长度不变），有动作才让人看见
+    ## 逐条明细不在控制台：-d 打开，或查 image_event 表
+    if [[ "${deleted}" -gt 0 || "${in_use}" -gt 0 || "${kept}" -gt 0 || "${gone}" -gt 0 ]]; then
+        _msg note "镜像台账 ${owner}/${branch}: 删除 ${deleted}, 在用保留 ${in_use}, 删除失败 ${kept}, 已不存在 ${gone} (keep=${keep_max})"
     fi
 }
 
