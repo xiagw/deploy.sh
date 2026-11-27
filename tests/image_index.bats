@@ -93,7 +93,7 @@ EOF
     grep -qx "1 my/proj main registry.example.com/my/mm:t4" "${G_IMAGE_INDEX}"
 }
 
-@test "failed rows do not consume the version window" {
+@test "failed rows do not consume the deployed window but the newest row survives" {
     ENV_IMAGE_KEEP_MAX=2
     cat >"${G_IMAGE_INDEX}" <<EOF
 1 my/proj main registry.example.com/my/mm:t1
@@ -103,10 +103,34 @@ EOF
 EOF
     run _clean_indexed_images
     [ "$status" -eq 0 ]
-    [ "$(wc -l <"${G_IMAGE_INDEX}")" -eq 2 ]
+    ## 已部署窗口(2) = t1,t3；最近推送窗口(2) = t3,t4
+    ## → 只删 t2（旧的失败版），t4 是刚 push 的失败版，保留
+    [ "$(wc -l <"${G_IMAGE_INDEX}")" -eq 3 ]
     grep -qx "1 my/proj main registry.example.com/my/mm:t1" "${G_IMAGE_INDEX}"
     grep -qx "1 my/proj main registry.example.com/my/mm:t3" "${G_IMAGE_INDEX}"
-    [ "$(wc -l <"${SKOPEO_LOG}")" -eq 2 ]
+    grep -qx "0 my/proj main registry.example.com/my/mm:t4" "${G_IMAGE_INDEX}"
+    [ "$(wc -l <"${SKOPEO_LOG}")" -eq 1 ]
+    grep -q "delete docker://registry.example.com/my/mm:t2" "${SKOPEO_LOG}"
+}
+
+@test "cleanup never deletes a concurrently pushed image that is not deployed yet" {
+    ## 2026-11-24 owen/dynamic-template：job A 的清理删了 job B 刚 push、
+    ## 1 秒后才 mark_deployed 的镜像；B 随后补写行 → "行在、镜像没了"
+    ENV_IMAGE_KEEP_MAX=3
+    cat >"${G_IMAGE_INDEX}" <<EOF
+1 my/proj main registry.example.com/my/mm:t1
+1 my/proj main registry.example.com/my/mm:t2
+1 my/proj main registry.example.com/my/mm:t3
+1 my/proj main registry.example.com/my/mm:t4
+0 my/proj main registry.example.com/my/mm:t5
+EOF
+    run _clean_indexed_images
+    [ "$status" -eq 0 ]
+    ## 已部署窗口 = t2,t3,t4；最近推送窗口 = t3,t4,t5 → 只删 t1，t5 必须活下来
+    [ "$(wc -l <"${SKOPEO_LOG}")" -eq 1 ]
+    grep -q "delete docker://registry.example.com/my/mm:t1" "${SKOPEO_LOG}"
+    run ! grep -q "t5" "${SKOPEO_LOG}"
+    grep -qx "0 my/proj main registry.example.com/my/mm:t5" "${G_IMAGE_INDEX}"
 }
 
 @test "cleanup never deletes this run's ref" {
@@ -214,7 +238,7 @@ EOF
     [ "$status" -eq 0 ]
     [ ! -s "${SKOPEO_LOG}" ]
     [ "$(wc -l <"${G_IMAGE_INDEX}")" -eq 2 ]
-    ! grep -q migrated "${G_IMAGE_INDEX}"
+    run ! grep -q migrated "${G_IMAGE_INDEX}"
 }
 
 @test "cleanup writes an audit log line for each deletion" {

@@ -1170,9 +1170,12 @@ _image_ref_in_use() {
 }
 
 _clean_indexed_images() {
-    # 回收索引里过期的镜像引用：按 (owner,branch) 只保留"顺序上最后 N 个已部署(1)的行"（N = ENV_IMAGE_KEEP_MAX，默认 3）
+    # 回收索引里过期的镜像引用，按 (owner,branch) 两个窗口取并集：
+    #   ① 保留顺序上最后 ENV_IMAGE_KEEP_MAX（默认 3）个"已部署(1)"的行——回滚靶子；
+    #   ② 保留顺序上最后 ENV_IMAGE_KEEP_RECENT（默认同 ①）行，不论 flag——兜住并发 run 刚 push、
+    #      还没 mark_deployed 的镜像（flag 仍为 0，只按 ① 会被当失败版误删）
     # 行序即推送序；与时间无关——长期不发布的项目，其当前版 + 前两版永远在，回滚/重拉都有镜像可拉
-    # flag=0（未部署成功）不参与保留 → 连续失败不会挤掉可回滚的好版本
+    # flag=0（未部署成功）不占 ①，故连续失败不会挤掉可回滚的好版本
     # 保命规则一：本轮 current_ref 不删（pod 可能正在拉，见 2026-10-02 fly-nginx 事件）
     # 保命规则二：集群仍在引用的 ref 不删（Deployment 模板 + 现存 Pod），见 _image_ref_in_use
     #   ——索引的 flag 只代表"部署判定"，判定失败但 pod 实际在跑时删掉镜像＝重启即挂
@@ -1218,21 +1221,37 @@ _clean_indexed_images() {
         refs+=("${line_ref}")
     done <"${G_IMAGE_INDEX}"
 
-    ## 每组 (owner,branch) 保留"顺序上最后 keep_max 个已部署(flag=1)的行"：行序即推送序，
-    ## 不需要排序/阈值。flag=0（未部署成功）不参与，故连续失败不会挤掉可回滚的好版本
-    local -A group_idx=() keep_idx=()
+    ## 每组 (owner,branch) 两个保护窗口：
+    ## 窗口一（已部署）：保留"顺序上最后 keep_max 个 flag=1 的行"，行序即推送序、不需要排序/阈值；
+    ##   flag=0 不参与，故连续失败不会挤掉可回滚的好版本。
+    ## 窗口二（最近推送）：再保留"最后 keep_recent 行（不论 flag）"——并发发布时另一条 run
+    ##   刚 push、还没 mark_deployed 的镜像 flag 仍是 0，只按窗口一会被当成失败版删掉，
+    ##   对方几秒后部署就拉不到镜像（2026-11-24 owen/dynamic-template：两个 job 相隔 3s，
+    ##   A 的清理删了 B 正要部署的 kf 镜像，随后 B 的 mark_deployed 补写行 → 行在镜像没了）
+    local -A deployed_idx=() recent_idx=() group_deployed=() group_all=()
     local i group numbers start k
+    local keep_recent="${ENV_IMAGE_KEEP_RECENT:-${keep_max}}"
+    [[ "${keep_recent}" =~ ^[0-9]+$ && "${keep_recent}" -ge 1 ]] || keep_recent="${keep_max}"
     for i in "${!refs[@]}"; do
-        [[ "${owners[i]}" == "${owner}" && "${flags[i]}" -gt 0 ]] || continue
+        [[ "${owners[i]}" == "${owner}" ]] || continue
         group="${owners[i]}|${branches[i]}"
-        group_idx["${group}"]+=" ${i}"
+        group_all["${group}"]+=" ${i}"
+        [[ "${flags[i]}" -gt 0 ]] && group_deployed["${group}"]+=" ${i}"
     done
-    for group in "${!group_idx[@]}"; do
-        read -r -a numbers <<<"${group_idx[${group}]}"
+    for group in "${!group_all[@]}"; do
+        read -r -a numbers <<<"${group_all[${group}]}"
+        start=$((${#numbers[@]} - keep_recent))
+        ((start < 0)) && start=0
+        for ((k = start; k < ${#numbers[@]}; k++)); do
+            recent_idx["${numbers[k]}"]=1
+        done
+    done
+    for group in "${!group_deployed[@]}"; do
+        read -r -a numbers <<<"${group_deployed[${group}]}"
         start=$((${#numbers[@]} - keep_max))
         ((start < 0)) && start=0
         for ((k = start; k < ${#numbers[@]}; k++)); do
-            keep_idx["${numbers[k]}"]=1
+            deployed_idx["${numbers[k]}"]=1
         done
     done
 
@@ -1252,8 +1271,9 @@ _clean_indexed_images() {
             kept=$((kept + 1))
             continue
         fi
-        ## 已部署且在本组最近 keep_max 版内 → 保留（回滚靶子）
-        if [[ "${flags[i]}" -gt 0 && -n "${keep_idx[${i}]:-}" ]]; then
+        ## 在任一保护窗口内 → 保留：已部署的最近几版（回滚靶子）或最近推送的几行
+        ## （后者兜住并发 run 刚 push、flag 仍为 0、几秒后才 mark_deployed 的镜像）
+        if [[ -n "${deployed_idx[${i}]:-}" || -n "${recent_idx[${i}]:-}" ]]; then
             keep+=("${flags[i]} ${owners[i]} ${branches[i]} ${ref}")
             kept=$((kept + 1))
             continue
@@ -1293,7 +1313,7 @@ _clean_indexed_images() {
     ## 默认全静默：索引维护是自动收尾动作，普通用户无需关注；-d 调试时才输出逐条明细与汇总
     ## 删除失败仍走上方 warn（会自动重试，且往往指向权限问题，需要可见）
     if [[ "${G_DEBUG_ON:-false}" == true ]]; then
-        _msg note "Indexed image cleanup: deleted=${deleted}, kept=${kept}, foreign=${foreign}, migrated=${migrated}, keep_max=${keep_max}"
+        _msg note "Indexed image cleanup: deleted=${deleted}, kept=${kept}, foreign=${foreign}, migrated=${migrated}, keep_max=${keep_max}, keep_recent=${keep_recent}"
     fi
 }
 
