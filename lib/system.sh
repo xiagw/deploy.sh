@@ -208,6 +208,44 @@ system_proxy() {
 # Certificate management module for deployment script
 # Handles SSL certificate operations using acme.sh
 
+_aliyun_domain_list_once() {
+    # 单轮取域名列表：每页上限 100，按 total 翻页取全；任一页取不到即返回 1 让调用方决定是否升级插件重试
+    # 输出：每行一个域名
+    local profile="${1:?profile required}" page=1 total=0 chunk domains=""
+    while :; do
+        chunk="$(aliyun --profile "${profile}" domain list --page "${page}" --limit 100 2>/dev/null)" || return 1
+        [[ -n "${chunk}" ]] || return 1
+        domains+="$(printf '%s' "${chunk}" | jq -r '.domains[]?.domain // empty')"$'\n'
+        total="$(printf '%s' "${chunk}" | jq -r '.total // 0')"
+        [[ "${total}" =~ ^[0-9]+$ ]] || total=0
+        (( page * 100 >= total )) && break
+        (( page >= 20 )) && break   # 2000 个域名的硬上限，防 total 异常导致死循环
+        page=$((page + 1))
+    done
+    printf '%s\n' "${domains}" | awk 'NF'
+}
+
+_aliyun_domain_list() {
+    # 列出阿里云账号下全部域名（走 domain 插件子命令）
+    # 阿里云 3.5+ 拦截父 CLI 直调域名 OpenAPI（Domain.Cli.UseAliyunDomain），只能 `aliyun domain list`
+    # 先直接调；失败（插件缺失/版本过旧被拦）时 `aliyun plugin install` 装或升到索引最新版后重试一次
+    #   —— 重复 install 是幂等的，已是最新时不会产生变更；只在出错时才付这次网络开销
+    # 两次都失败返回 1，由调用方打 error 并跳过阿里云域名（不静默）
+    local profile="${1:?profile required}" result=""
+    if result="$(_aliyun_domain_list_once "${profile}")"; then
+        printf '%s\n' "${result}" | awk 'NF'
+        return 0
+    fi
+    _msg note "aliyun domain list failed; installing/upgrading aliyun-cli-domain and retrying"
+    aliyun plugin install --name aliyun-cli-domain >/dev/null 2>&1 || true
+    if result="$(_aliyun_domain_list_once "${profile}")"; then
+        printf '%s\n' "${result}" | awk 'NF'
+        return 0
+    fi
+    _msg error "aliyun domain list still failing after plugin install/upgrade"
+    return 1
+}
+
 system_cert_renew() {
     # 续期 SSL 证书（内部函数）
     # This function handles the actual certificate renewal process
@@ -303,10 +341,7 @@ system_cert_renew() {
                 --access-key-secret "${SAVED_Ali_Secret:-none}"
             export Ali_Key=$SAVED_Ali_Key
             export Ali_Secret=$SAVED_Ali_Secret
-            domains="$(
-                aliyun --profile "${profile_name}" domain QueryDomainList --PageNum 1 --PageSize 100 |
-                    jq -r '.Data.Domain[].DomainName' || true
-            )"
+            domains="$(_aliyun_domain_list "${profile_name}")" || domains=""
             ;;
         dns_tencent)
             _msg warn "dns type: tencent"
