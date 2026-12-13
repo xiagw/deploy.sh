@@ -407,6 +407,7 @@ system_cert_renew() {
             for id in "${ENV_NGINX_PROJECT_ID[@]}"; do
                 _msg note "create gitlab pipeline, project id is $id"
                 $glab_cmd api --method POST "projects/${id}/pipeline" --field "ref=main" || true
+                echo
             done
         else
             ## 否则使用 gitlab 搜索 nginx 项目
@@ -415,6 +416,7 @@ system_cert_renew() {
             while read -r id; do
                 _msg note "create gitlab pipeline, project id is $id"
                 $glab_cmd api --method POST "projects/${id}/pipeline" --field "ref=main" || true
+                echo
             done < <($glab_cmd api "projects?search=nginx&simple=true" 2>/dev/null | jq -r '.[].id // empty' || true)
         fi
     else
