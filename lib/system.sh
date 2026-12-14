@@ -288,8 +288,8 @@ system_cert_renew() {
         else
             continue
         fi
-        dns_type=${file##*.}
         source "$file"
+        dns_type="${file##*.}"
 
         case "${dns_type}" in
         dns_gd)
@@ -352,14 +352,14 @@ system_cert_renew() {
             )"
             ;;
         dns_manual)
-            _msg warn "get domains from ${file}"
-            ## "${file}" 内有 domains="example1.com example2.com example3.com"
-            ## 用 sed 提取，避免 grep -oP 在 BSD/macOS grep 上不可用
-            domains="$(sed -n 's/^[[:space:]]*domains=[[:space:]]*//p' "$file" 2>/dev/null || true)"
-            echo "$domains"
+            ## 账号文件里的域名写法两种都支持：domains="a.com b.com" 或数组 domains=(a.com b.com)
+            ## source 之后统一展开即可；不要再 sed 抠字面量（数组会带出括号变成 "(a.com)"）
+            domains="${domains[*]:-}"
+            _msg error "dns_manual account skipped: manual mode cannot auto-renew (${file}); migrate it to dns_ali / dns_cf / dns_gd / dns_tencent"
+            continue
             ;;
         *)
-            _msg warn "unknown dns type: $dns_type"
+            _msg warn "unknown dns type: ${dns_type} (supported: dns_ali / dns_cf / dns_gd / dns_tencent / dns_manual)"
             continue
             ;;
         esac
