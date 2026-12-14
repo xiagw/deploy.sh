@@ -28,7 +28,9 @@ call_tencent_api() {
     [[ -n "${profile:-}" && $has_profile -eq 0 ]] && api_args+=(--profile "$profile")
 
     local result
-    if result=$(tccli "${api_args[@]}" 2>&1); then
+    # 屏蔽 Python 警告：tccli 升级后首次运行会编译内置 colorama，SyntaxWarning 经 stderr
+    # 合并进 stdout 会污染 JSON（本项目所有解析都走 jq）
+    if result=$(PYTHONWARNINGS=ignore tccli "${api_args[@]}" 2>&1); then
         printf '%s\n' "$result"
         return 0
     fi

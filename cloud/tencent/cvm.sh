@@ -30,6 +30,13 @@ show_cvm_help() {
     echo "  reboot [<实例ID>]                        - 重启实例"
     echo "  del [<实例ID>] [--release-disks]         - 销毁实例（--release-disks 一并释放非弹性数据盘）"
     echo "  ssh [<实例ID>] [命令...]                 - SSH 登录实例，指定命令则远程执行"
+    echo "  run <命令> [选项]                        - 用 TAT 在批量实例上执行命令（仅 RUNNING）"
+    echo "       --regions ap-a,ap-b   跨地域批量（默认当前地域）"
+    echo "       --ids ins-a,ins-b     只对指定实例"
+    echo "       --timeout 600         单条命令超时秒数（默认 600，最大 86400）"
+    echo "       --user <用户名>       以指定用户执行（默认 root）"
+    echo "       --dry-run             只列出目标实例，不执行"
+    echo "       --ignore-errors       有实例失败也返回 0"
     echo "  regions                                  - 列出 CVM 支持的地域"
     echo "  get-key [format]                         - 列出 SSH 密钥对"
     echo "  add-key [<名称>]                         - 创建密钥对（腾讯云生成私钥，自动落盘 600）"
@@ -67,6 +74,7 @@ handle_cvm_commands() {
     reboot) cvm_reboot "$@" ;;
     del) cvm_terminate "$@" ;;
     ssh) cvm_ssh "$@" ;;
+    run) cvm_run "$@" ;;
     regions) cvm_regions "$@" ;;
     get-key) cvm_key_list "$@" ;;
     add-key) cvm_key_create "$@" ;;
@@ -626,4 +634,291 @@ cvm_set() {
         cvm ModifyInstancesAttribute \
         --InstanceIds "$(jq -nc --arg i "${instance_id}" '[$i]')" \
         --InstanceName "${new_name}"
+}
+
+# ---------- 批量执行（TAT 自动化助手） ----------
+
+# 在批量实例上执行命令：按地域分别提交 TAT RunCommand，再轮询执行结果
+# 用法: run <命令> [--regions r1,r2] [--ids i1,i2] [--timeout 秒] [--user 用户名]
+#                 [--command-type SHELL|POWERSHELL|BAT] [--dry-run]
+# 说明:
+# - 先用 DescribeAutomationAgentStatus 过滤：agent 必须 Online，且 Linux 对应 SHELL、
+#   Windows 对应 POWERSHELL/BAT（TAT 只要批次里有一台不匹配就整批拒绝）
+# - 只挑 RUNNING 实例；单次上限 100 台，超过自动分批
+# - 命令以 base64 传入；默认 root、工作目录 /root
+# - 任一实例非 SUCCESS 时整体退出码为 1
+cvm_run() {
+    local command=${1:-}
+    shift || true
+    local regions_arg="" ids_arg="" timeout=600 run_user="" dry_run=false command_type=SHELL
+    local ignore_errors=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+        --regions) regions_arg=$2; shift ;;
+        --ids) ids_arg=$2; shift ;;
+        --timeout) timeout=$2; shift ;;
+        --user) run_user=$2; shift ;;
+        --command-type) command_type=${2^^}; shift ;;
+        --dry-run) dry_run=true ;;
+        --ignore-errors) ignore_errors=true ;;
+        *)
+            echo "错误：未知参数：$1" >&2
+            return 1
+            ;;
+        esac
+        shift
+    done
+
+    if [ -z "${command}" ]; then
+        echo "错误：需要执行的命令。" >&2
+        echo "用法：$0 cvm run '<命令>' [--regions r1,r2] [--ids i1,i2] [--timeout 600] [--command-type SHELL] [--dry-run]" >&2
+        return 1
+    fi
+    case "${command_type}" in
+    SHELL | POWERSHELL | BAT) ;;
+    *)
+        echo "错误：--command-type 只支持 SHELL / POWERSHELL / BAT。" >&2
+        return 1
+        ;;
+    esac
+    if ! [[ "${timeout}" =~ ^[0-9]+$ ]] || [ "${timeout}" -lt 1 ] || [ "${timeout}" -gt 86400 ]; then
+        echo "错误：--timeout 需为 1-86400 的整数。" >&2
+        return 1
+    fi
+
+    # 命令类型与 agent 环境必须匹配
+    local want_env=Linux
+    [ "${command_type}" != "SHELL" ] && want_env=Windows
+
+    local -a regions=()
+    if [ -n "${regions_arg}" ]; then
+        IFS=',' read -r -a regions <<<"${regions_arg}"
+    else
+        regions=("${region:-ap-guangzhou}")
+    fi
+
+    declare -A region_ids=() region_detail=()
+    local -a run_regions=()
+    local r all ids_filter agents keep_ids keep_detail skipped iid iname aenv astat
+
+    for r in "${regions[@]}"; do
+        if ! all=$(cvm_describe_all_instances "${r}"); then
+            echo "警告：地域 ${r} 查询实例失败，跳过。" >&2
+            continue
+        fi
+        if [ -n "${ids_arg}" ]; then
+            ids_filter=$(jq -r --arg ids "${ids_arg}" \
+                '.InstanceSet[]? | select(.InstanceId as $i | ($ids | split(",")) | index($i)) | "\(.InstanceId)\t\(.InstanceName // "-")"' <<<"${all}")
+        else
+            ids_filter=$(jq -r '.InstanceSet[]? | select(.InstanceState == "RUNNING") | "\(.InstanceId)\t\(.InstanceName // "-")"' <<<"${all}")
+        fi
+        if [ -z "${ids_filter}" ]; then
+            echo "提示：地域 ${r} 没有可执行的目标实例（未指定 --ids 时只取 RUNNING）。" >&2
+            continue
+        fi
+
+        # 查 agent 状态，按环境与在线状态过滤
+        local ids_json
+        ids_json=$(awk -F'\t' '{print $1}' <<<"${ids_filter}" | jq -R . | jq -sc .)
+        if ! agents=$(call_tencent_api tat DescribeAutomationAgentStatus \
+            --InstanceIds "${ids_json}" --region "${r}" 2>/dev/null); then
+            echo "警告：地域 ${r} 查询 TAT agent 状态失败，跳过。" >&2
+            continue
+        fi
+
+        unset agent_env agent_status
+        declare -A agent_env=() agent_status=()
+        while IFS=$'\t' read -r iid aenv astat; do
+            [ -n "${iid}" ] && agent_env[$iid]=$aenv && agent_status[$iid]=$astat
+        done < <(jq -r '.AutomationAgentSet[]? | "\(.InstanceId)\t\(.Environment // "Unknown")\t\(.AgentStatus // "Unknown")"' <<<"${agents}")
+
+        keep_ids=""
+        keep_detail=""
+        skipped=""
+        while IFS=$'\t' read -r iid iname; do
+            [ -z "${iid}" ] && continue
+            aenv=${agent_env[$iid]:-Unknown}
+            astat=${agent_status[$iid]:-Unknown}
+            if [ "${astat}" != "Online" ]; then
+                skipped+="    ${iid} ${iname} — agent ${astat}"$'\n'
+                continue
+            fi
+            if [ "${aenv}" != "${want_env}" ]; then
+                skipped+="    ${iid} ${iname} — ${aenv}（需 ${want_env}）"$'\n'
+                continue
+            fi
+            keep_ids+="${iid} "
+            keep_detail+="${iid}"$'\t'"${iname}"$'\n'
+        done <<<"${ids_filter}"
+
+        if [ -n "${skipped}" ]; then
+            echo "提示：地域 ${r} 跳过以下实例：" >&2
+            printf '%s' "${skipped}" >&2
+        fi
+        if [ -z "${keep_ids}" ]; then
+            echo "提示：地域 ${r} 过滤后没有可执行实例。" >&2
+            continue
+        fi
+
+        region_ids[$r]=${keep_ids}
+        region_detail[$r]=${keep_detail}
+        run_regions+=("$r")
+    done
+
+    if [ ${#run_regions[@]} -eq 0 ]; then
+        echo "错误：没有找到可执行的目标实例（类型 ${command_type} 需 ${want_env} + Agent Online）。" >&2
+        return 1
+    fi
+
+    local total=0
+    for r in "${run_regions[@]}"; do
+        total=$((total + $(awk -F'\t' 'NF' <<<"${region_detail[$r]}" | wc -l | tr -d ' ')))
+    done
+
+    if [ "${dry_run}" = true ]; then
+        echo "将要执行的目标（共 ${total} 台，dry-run 未执行）："
+        echo "命令类型：${command_type}（目标环境 ${want_env}）"
+        echo "命令：${command}"
+        for r in "${run_regions[@]}"; do
+            local cnt
+            cnt=$(awk -F'\t' 'NF' <<<"${region_detail[$r]}" | wc -l | tr -d ' ')
+            echo "  ${r}（${cnt} 台）："
+            awk -F'\t' 'NF == 0 {next} {printf "    %-20s %s\n", $1, $2}' <<<"${region_detail[$r]}"
+        done
+        return 0
+    fi
+
+    local content_b64
+    content_b64=$(printf '%s' "${command}" | base64 | tr -d '\n')
+
+    local -a invocations=()
+    local -a ids=() batch=()
+    local offset inv submit_failed=0 one
+
+    for r in "${run_regions[@]}"; do
+        read -r -a ids <<<"${region_ids[$r]}"
+        offset=0
+        while [ "${offset}" -lt "${#ids[@]}" ]; do
+            batch=("${ids[@]:offset:100}")
+            offset=$((offset + 100))
+
+            if inv=$(_cvm_run_submit "${r}" "${batch[@]}"); then
+                invocations+=("${r}|${inv}")
+                echo "已提交：${r}（${#batch[@]} 台）InvocationId=${inv}"
+                continue
+            fi
+
+            # 整批被拒（常见：批次里混了 Windows / agent 离线）→ 拆成单台逐个提交
+            if [ ${#batch[@]} -gt 1 ]; then
+                echo "警告：地域 ${r} 整批提交被拒，改为逐台提交。" >&2
+                for one in "${batch[@]}"; do
+                    if inv=$(_cvm_run_submit "${r}" "${one}"); then
+                        invocations+=("${r}|${inv}")
+                        echo "  已提交：${r} ${one}"
+                    else
+                        echo "  跳过：${r} ${one}（提交失败）" >&2
+                        submit_failed=$((submit_failed + 1))
+                    fi
+                done
+            else
+                echo "  跳过：${r} ${batch[0]}（提交失败）" >&2
+                submit_failed=$((submit_failed + 1))
+            fi
+        done
+    done
+
+    if [ ${#invocations[@]} -eq 0 ]; then
+        echo "错误：没有任何任务提交成功（失败 ${submit_failed} 台）。" >&2
+        [ "${ignore_errors}" = true ] && return 0
+        return 1
+    fi
+    if [ "${submit_failed}" -gt 0 ]; then
+        echo "警告：${submit_failed} 台未能提交，已跳过。" >&2
+    fi
+
+    local deadline
+    deadline=$(( $(date +%s) + timeout + 180 ))
+    local failed=0 succeeded=0 entry region_name iv tasks pending
+
+    for entry in "${invocations[@]}"; do
+        region_name=${entry%%|*}
+        iv=${entry##*|}
+        echo
+        echo "===== ${region_name} 执行结果（${iv}）====="
+
+        while :; do
+            if ! tasks=$(call_tencent_api tat DescribeInvocationTasks \
+                --Filters "[{\"Name\":\"invocation-id\",\"Values\":[\"${iv}\"]}]" \
+                --Limit 100 --region "${region_name}" 2>/dev/null); then
+                echo "警告：查询 ${region_name} 执行结果失败。" >&2
+                break
+            fi
+            pending=$(jq '[.InvocationTaskSet[]? | select(.TaskStatus == "RUNNING" or .TaskStatus == "PENDING")] | length' <<<"${tasks}")
+            [ "${pending}" -eq 0 ] && break
+            if [ "$(date +%s)" -ge "${deadline}" ]; then
+                echo "警告：等待 ${region_name} 执行结果超时，以下为当前状态。" >&2
+                break
+            fi
+            sleep 3
+        done
+
+        jq -r '.InvocationTaskSet[]? |
+            "\(.TaskStatus)\t\(.InstanceId)\texit=\(.TaskResult.ExitCode // "-")\t\(.TaskResult.Output // "")"' \
+            <<<"${tasks}" | while IFS=$'\t' read -r status instance_id exit_code output; do
+            printf '  %-10s %-20s %s\n' "${status}" "${instance_id}" "${exit_code}"
+            if [ -n "${output}" ]; then
+                printf '%s' "${output}" | _cvm_b64_decode | sed 's/^/      /' | head -30
+            fi
+        done
+
+        local ok bad
+        ok=$(jq '[.InvocationTaskSet[]? | select(.TaskStatus == "SUCCESS")] | length' <<<"${tasks}")
+        bad=$(jq '[.InvocationTaskSet[]? | select(.TaskStatus != "SUCCESS")] | length' <<<"${tasks}")
+        succeeded=$((succeeded + ok))
+        failed=$((failed + bad))
+        echo "  汇总：成功 ${ok} / 未成功 ${bad}"
+    done
+
+    echo
+    echo "总计：成功 ${succeeded} 台，未成功 ${failed} 台，未提交 ${submit_failed} 台"
+    if [ $((failed + submit_failed)) -gt 0 ]; then
+        [ "${ignore_errors}" = true ] && { echo "（--ignore-errors：忽略失败，退出码 0）"; return 0; }
+        return 1
+    fi
+    return 0
+}
+
+# 提交一批 TAT 任务，成功时 stdout 只有 InvocationId
+# 用法: inv=$(_cvm_run_submit <地域> <实例ID...>) || 失败
+_cvm_run_submit() {
+    local r=$1
+    shift
+    local ids_json submitted inv
+    ids_json=$(printf '%s\n' "$@" | jq -R . | jq -sc .)
+
+    local -a args=(--InstanceIds "${ids_json}" --CommandType "${command_type}" \
+        --CommandName "deploy-sh" --Content "${content_b64}" \
+        --Timeout "${timeout}" --SaveCommand false)
+    [ -n "${run_user}" ] && args+=(--Username "${run_user}")
+
+    if ! submitted=$(call_tencent_api tat RunCommand "${args[@]}" --region "${r}" 2>&1); then
+        echo "  提交失败（${r}）：${submitted}" >&2
+        return 1
+    fi
+    inv=$(jq -r '.InvocationId // empty' <<<"${submitted}")
+    if [ -z "${inv}" ]; then
+        echo "  提交未返回 InvocationId（${r}）：${submitted}" >&2
+        return 1
+    fi
+    echo "${inv}"
+}
+
+# TAT 的 TaskResult.Output 是 base64；GNU 用 -d，BSD/macOS 用 -D
+_cvm_b64_decode() {
+    if printf 'aGVsbG8K' | base64 -d >/dev/null 2>&1; then
+        base64 -d
+    else
+        base64 -D
+    fi
 }
