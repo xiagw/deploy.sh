@@ -246,6 +246,33 @@ _aliyun_domain_list() {
     return 1
 }
 
+_tencent_dnspod_domains() {
+    # 列出腾讯云 DNSPod 账号下全部域名（证书续期用），每行一个
+    # 必须查 dnspod DescribeDomainList：域名注册产品 domain DescribeDomainNameList 只列注册域名，
+    #   DNSPod 托管域名返回空（2026-12 oupire 账号 DomainSet=[]，实际 DNSPod 下有 2 个域名）
+    # AK 走环境变量传入 tccli，不执行 `tccli configure set`，避免覆盖本机 default profile
+    # 分页：返回 DomainCountInfo.DomainTotal，Limit 100 翻到底（另设 20 页上限防异常死循环）
+    local secret_id="${1:-}" secret_key="${2:-}" offset=0 limit=100 total=0 count=0 chunk domains=""
+    if [[ -z "${secret_id}" || -z "${secret_key}" ]]; then
+        _msg error "Missing Tencent SecretId/SecretKey in account file"
+        return 1
+    fi
+    while :; do
+        chunk="$(TENCENTCLOUD_SECRET_ID="${secret_id}" TENCENTCLOUD_SECRET_KEY="${secret_key}" \
+            tccli dnspod DescribeDomainList --Limit "${limit}" --Offset "${offset}" --output json 2>/dev/null)" || return 1
+        [[ -n "${chunk}" ]] || return 1
+        domains+="$(printf '%s' "${chunk}" | jq -r '.DomainList[]?.Name // empty')"$'\n'
+        total="$(printf '%s' "${chunk}" | jq -r '.DomainCountInfo.DomainTotal // 0')"
+        count="$(printf '%s' "${chunk}" | jq -r '.DomainList | length')"
+        [[ "${total}" =~ ^[0-9]+$ ]] || total=0
+        [[ "${count}" =~ ^[0-9]+$ ]] || count=0
+        offset=$((offset + limit))
+        (( offset >= total || count == 0 )) && break
+        (( offset >= 2000 )) && break
+    done
+    printf '%s\n' "${domains}" | awk 'NF'
+}
+
 system_cert_renew() {
     # 续期 SSL 证书（内部函数）
     # This function handles the actual certificate renewal process
@@ -346,10 +373,7 @@ system_cert_renew() {
         dns_tencent)
             _msg warn "dns type: tencent"
             _install_tencent_cli
-            tccli configure set secretId "${SAVED_Tencent_SecretId:-none}" secretKey "${SAVED_Tencent_SecretKey:-none}"
-            domains="$(
-                tccli domain DescribeDomainNameList --output json | jq -r '.DomainSet[] | .DomainName' || true
-            )"
+            domains="$(_tencent_dnspod_domains "${SAVED_Tencent_SecretId:-}" "${SAVED_Tencent_SecretKey:-}")" || domains=""
             ;;
         dns_manual)
             ## 账号文件里的域名写法两种都支持：domains="a.com b.com" 或数组 domains=(a.com b.com)
