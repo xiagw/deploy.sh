@@ -648,7 +648,8 @@ rds_db_list() {
 rds_db_create() {
     local instance_id=$1
     local db_name=$2
-    local charset=${3:-utf8mb4}
+    # 不预设默认字符集：空则下面按引擎取（PHP 的 utf8mb4 在 PG/SQL Server 上非法）
+    local charset=${3:-}
 
     instance_id=$(_rds_resolve_instance_id "$instance_id" "选择要创建数据库的 RDS 实例") || return 1
 
