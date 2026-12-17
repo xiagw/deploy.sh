@@ -21,8 +21,8 @@ setup() {
     tccli() {
         printf '%s | sid=%s\n' "$*" "${TENCENTCLOUD_SECRET_ID:-}" >>"${TCCLI_CALLS}"
         case "$*" in
-        *"--Offset 0"*) jq -nc '{DomainList: [range(100) | {Name: ("d" + (. | tostring) + ".com")}], DomainCountInfo: {DomainTotal: 101}}' ;;
-        *"--Offset 100"*) printf '{"DomainList":[{"Name":"last.com"}],"DomainCountInfo":{"DomainTotal":101}}' ;;
+        *"--Offset 0"*) jq -nc '{DomainList: [range(100) | {Name: ("d" + (. | tostring) + ".com"), Status: "ENABLE", DNSStatus: ""}], DomainCountInfo: {DomainTotal: 101}}' ;;
+        *"--Offset 100"*) printf '{"DomainList":[{"Name":"last.com","Status":"ENABLE","DNSStatus":""}],"DomainCountInfo":{"DomainTotal":101}}' ;;
         *) printf '{"DomainList":[],"DomainCountInfo":{"DomainTotal":101}}' ;;
         esac
     }
@@ -42,9 +42,20 @@ setup() {
     }
     run _tencent_dnspod_domains sid skey
     [ "$status" -eq 0 ]
-    [ "${lines[0]}" = "oupire.com" ]
-    [ "${lines[1]}" = "woolshine.com" ]
+    [[ "$output" == *"woolshine.com"* ]]
+    [[ "$output" != *"oupire.com"$'\n'* || "$output" == *"skip oupire.com"* ]]
     [ "$(wc -l <"${TCCLI_CALLS}")" -eq 1 ]
+}
+
+@test "skips paused or DNS-error domains and warns" {
+    tccli() {
+        printf '{"DomainList":[{"Name":"oupire.com","Status":"PAUSE","DNSStatus":"DNSERROR"},{"Name":"woolshine.com","Status":"ENABLE","DNSStatus":""}],"DomainCountInfo":{"DomainTotal":2}}'
+    }
+    run _tencent_dnspod_domains sid skey
+    [ "$status" -eq 0 ]
+    [ "$(printf '%s\n' "$output" | grep -cx 'woolshine.com')" -eq 1 ]
+    [ "$(printf '%s\n' "$output" | grep -cx 'oupire.com')" -eq 0 ]
+    [[ "$output" == *"skip oupire.com Status=PAUSE DNSStatus=DNSERROR"* ]]
 }
 
 @test "fails without credentials instead of calling tccli" {

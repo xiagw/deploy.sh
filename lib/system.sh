@@ -257,11 +257,22 @@ _tencent_dnspod_domains() {
         _msg error "Missing Tencent SecretId/SecretKey in account file"
         return 1
     fi
+    local skipped line
     while :; do
         chunk="$(TENCENTCLOUD_SECRET_ID="${secret_id}" TENCENTCLOUD_SECRET_KEY="${secret_key}" \
             tccli dnspod DescribeDomainList --Limit "${limit}" --Offset "${offset}" --output json 2>/dev/null)" || return 1
         [[ -n "${chunk}" ]] || return 1
-        domains+="$(printf '%s' "${chunk}" | jq -r '.DomainList[]?.Name // empty')"$'\n'
+        ## 只取 DNSPod 真能应答 DNS-01 的域名：
+        ##   Status != ENABLE（如 PAUSE：解析被暂停，TXT 写进去不会对外生效）
+        ##   DNSStatus == DNSERROR（NS 不指向 DNSPod，如域名已迁到 Cloudflare）
+        ## 这类域名要在实际托管 DNS 的账号文件里续签，这里跳过并提示（写 stderr，别污染域名列表）
+        domains+="$(printf '%s' "${chunk}" | jq -r '.DomainList[]? | select(.Status == "ENABLE") | select((.DNSStatus // "") != "DNSERROR") | .Name')"$'\n'
+        skipped="$(printf '%s' "${chunk}" | jq -r '.DomainList[]? | select(.Status != "ENABLE" or ((.DNSStatus // "") == "DNSERROR")) | "\(.Name) Status=\(.Status) DNSStatus=\(.DNSStatus // "-")"')"
+        if [[ -n "${skipped}" ]]; then
+            while IFS= read -r line; do
+                [[ -n "${line}" ]] && _msg warn "skip ${line} (DNS not served by DNSPod)" >&2
+            done <<<"${skipped}"
+        fi
         total="$(printf '%s' "${chunk}" | jq -r '.DomainCountInfo.DomainTotal // 0')"
         count="$(printf '%s' "${chunk}" | jq -r '.DomainList | length')"
         [[ "${total}" =~ ^[0-9]+$ ]] || total=0
