@@ -12,6 +12,7 @@ show_ecs_help() {
     echo "  get                                      - 获取 ECS 实例"
     echo "  add [名称]                               - 添加 ECS 实例（名称可选，如未提供将自动生成）"
     echo "  set [<实例ID>] [<新名称>]                - 设置 ECS 实例（实例ID和新名称都是可选的，可使用fzf选择）"
+    echo "  set-charge [<实例ID>] <PostPaid|PrePaid> [选项] - 转换计费方式（包年包月↔按量付费；选项：--period N --period-unit Month|Week --include-data-disks --dry-run）"
     echo "  del [<实例ID>]                           - 删除 ECS 实例（实例ID可选，可使用fzf选择；包年包月实例仅已到期可释放）"
     echo "  get-key                                  - 列出 SSH 密钥对"
     echo "  add-key [密钥对名称]                     - 添加 SSH 密钥对（无参数时可交互选择创建/导入，名称默认 xkk）"
@@ -36,6 +37,8 @@ show_ecs_help() {
     echo "  $0 ecs add my-instance"
     echo "  $0 ecs set i-bp67acfmxazb4ph**** new-name"
     echo "  $0 ecs del i-bp67acfmxazb4ph****"
+    echo "  $0 ecs set-charge i-bp67acfmxazb4ph**** PostPaid    # 包年包月 → 按量付费"
+    echo "  $0 ecs set-charge i-bp67acfmxazb4ph**** PrePaid --period 3 --period-unit Month"
     echo "  $0 ecs start i-bp67acfmxazb4ph****"
     echo "  $0 ecs stop i-bp67acfmxazb4ph****"
     echo "  $0 ecs reinstall i-bp67acfmxazb4ph**** m-bp1xxx          # 更换操作系统"
@@ -65,6 +68,7 @@ handle_ecs_commands() {
     get) ecs_list "$@" ;;
     add) ecs_create "$@" ;;
     set) ecs_update "$@" ;;
+    set-charge) ecs_set_charge "$@" ;;
     del) ecs_delete "$@" ;;
     get-key) ecs_key_list "$@" ;;
     add-key) ecs_key_create "$@" ;;
@@ -596,6 +600,96 @@ ecs_delete() {
         --instance-id "$instance_id" \
         --biz-force true \
         "${terminate_args[@]}"
+}
+
+# 转换实例计费方式（ModifyInstanceChargeType）：
+#   PostPaid：包年包月 → 按量付费（按订单剩余价值退款，原活动折扣/代金券优惠失效）
+#   PrePaid ：按量付费 → 包年包月（默认 1 个月，--period/--period-unit 可改）
+# 用法: ecs set-charge [<实例ID>] <PostPaid|PrePaid> [--period N] [--period-unit Month|Week] [--include-data-disks] [--dry-run]
+ecs_set_charge() {
+    local instance_id="" target="" period="" period_unit="" include_disks=false dry_run=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+        --period) period="${2:?--period 需要数字}" && shift 2 ;;
+        --period-unit) period_unit="${2:?--period-unit 需要 Month|Week}" && shift 2 ;;
+        --include-data-disks) include_disks=true && shift ;;
+        --dry-run) dry_run=true && shift ;;
+        -h | --help)
+            echo "用法：ecs set-charge [<实例ID>] <PostPaid|PrePaid> [--period N] [--period-unit Month|Week] [--include-data-disks] [--dry-run]"
+            echo "  PostPaid：包年包月 → 按量付费（退剩余价值；原折扣/代金券优惠失效）"
+            echo "  PrePaid ：按量付费 → 包年包月（默认 1 个月）"
+            return 0
+            ;;
+        -*)
+            echo "错误：未知参数：$1" >&2
+            return 1
+            ;;
+        *)
+            if [ -z "$instance_id" ]; then
+                instance_id="$1"
+            elif [ -z "$target" ]; then
+                target="$1"
+            else
+                echo "错误：多余的参数：$1" >&2
+                return 1
+            fi
+            shift
+            ;;
+        esac
+    done
+
+    local raw
+    raw=$(_ecs_resolve_instance_id "$instance_id" "选择要转换计费方式的 ECS 实例") || return 1
+    instance_id=$(echo "$raw" | awk '{print $1}')
+
+    # 目标计费方式（兼容大小写 / 中文别名）
+    local target_lc
+    target_lc=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
+    case "$target_lc" in
+    postpaid | 按量 | 按量付费) target="PostPaid" ;;
+    prepaid | 包年 | 包年包月) target="PrePaid" ;;
+    *)
+        echo "错误：目标计费方式必须是 PostPaid 或 PrePaid（当前：${target:-空}）" >&2
+        return 1
+        ;;
+    esac
+
+    # 当前计费方式：已是目标则直接返回
+    local cur
+    cur=$(call_aliyun_api ecs describe-instances --biz-region-id "${region:-}" \
+        --instance-ids "$(jq -nc --arg i "$instance_id" '[$i]')" 2>/dev/null |
+        jq -r '.Instances.Instance[0].InstanceChargeType // ""')
+    if [ -n "$cur" ] && [ "$cur" = "$target" ]; then
+        echo "实例 $instance_id 当前已是 ${target}，无需转换。"
+        return 0
+    fi
+
+    local cli_args=(--biz-region-id "${region:-}" \
+        --instance-ids "$(jq -nc --arg i "$instance_id" '[$i]')" \
+        --instance-charge-type "$target")
+    if [ "$target" = "PrePaid" ]; then
+        cli_args+=(--period "${period:-1}" --period-unit "${period_unit:-Month}")
+        if $include_disks; then cli_args+=(--include-data-disks true); fi
+    fi
+
+    if $dry_run; then
+        # CLI 级 dry-run：打印请求详情、不发送（API 的 DryRun 参数会把「预检通过」当错误返回，不好用）
+        cli_args+=(--cli-dry-run)
+    else
+        local prompt="将实例 $instance_id 的计费方式 ${cur:-?} → ${target}"
+        if [ "$target" = "PostPaid" ]; then
+            prompt+="（按剩余价值退款；原折扣/代金券优惠失效，转回包月可能无原折扣）"
+        fi
+        confirm_action "$prompt" || return 1
+    fi
+
+    if $dry_run; then
+        echo "转换实例计费方式：$instance_id → $target（dry-run 仅预检）"
+    else
+        echo "转换实例计费方式：$instance_id → $target"
+    fi
+    call_api_logged "ecs" "set-charge" "错误：计费方式转换失败。" \
+        -- ecs modify-instance-charge-type "${cli_args[@]}"
 }
 
 # 更换操作系统（重装系统盘，保留数据盘；实例需处于已停止状态）
